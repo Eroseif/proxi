@@ -18,6 +18,9 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
@@ -41,7 +44,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.proxi.data.ProfileEntity
+import app.proxi.wireless.NearbyManager
 
 enum class Tab(val label: String, val icon: ImageVector) {
     Nearby("Nearby", Icons.Filled.NearMe),
@@ -88,33 +93,59 @@ fun MainScreen(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics:
 
 @Composable
 private fun NearbyTab(profile: ProfileEntity) {
-    val bmp by rememberProfileBitmap(profile.picturePath)
-    Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Text("Nearby", style = MaterialTheme.typography.headlineSmall)
-        Card(
-            shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-        ) {
-            Row(
-                Modifier.fillMaxWidth().padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Avatar(bmp, profile.name, 56.dp)
-                Column {
-                    Text("You: ${profile.name}", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Age ${if (profile.showAge && profile.age != null) "shown" else "hidden"} · picture ${if (profile.showPicture && profile.picturePath != null) "shown" else "hidden"}",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+    val users by NearbyManager.users.collectAsStateWithLifecycle()
+    val btOn by NearbyManager.bluetoothOn.collectAsStateWithLifecycle()
+    val scanning by NearbyManager.running.collectAsStateWithLifecycle()
+    var query by rememberSaveable { mutableStateOf("") }
+    val shown = users.filter { it.name.contains(query.trim(), ignoreCase = true) }
+
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Nearby", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 20.dp))
+        Text(
+            when {
+                !btOn -> "Bluetooth is off. Turn it on to find people nearby."
+                !scanning -> "Starting discovery..."
+                users.isEmpty() -> "Scanning. No PROXI users found yet. PROXI must be open on the other phone, with Bluetooth on (and Location on for Android 10 to 12)."
+                else -> "${users.size} nearby"
+            },
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("Search nearby users") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(shown, key = { it.token }) { u ->
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Avatar(null, u.name, 48.dp)
+                        Column(Modifier.weight(1f)) {
+                            Text(u.name + (u.age?.let { ", $it" } ?: ""), style = MaterialTheme.typography.titleMedium)
+                            Text(u.status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text(
+                            when {
+                                u.rssi > -60 -> "Very close"
+                                u.rssi > -75 -> "Near"
+                                else -> "Far"
+                            },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
             }
         }
-        Text(
-            "The nearby user list is built on top of the wireless layer in Milestone 3. To test discovery and direct communication between two phones now, open Settings → Wireless diagnostics.",
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }
 

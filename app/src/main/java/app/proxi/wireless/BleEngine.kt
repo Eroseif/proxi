@@ -60,6 +60,7 @@ class BleEngine(
     private var token: ByteArray = newToken()
 
     @Volatile var profileName: String = ""
+    @Volatile var profilePayload: String = ""
     var isRunning = false
         private set
 
@@ -188,7 +189,7 @@ class BleEngine(
         override fun onCharacteristicReadRequest(
             device: BluetoothDevice, requestId: Int, offset: Int, characteristic: BluetoothGattCharacteristic
         ) {
-            val full = profileName.toByteArray(Charsets.UTF_8)
+            val full = profilePayload.ifEmpty { profileName }.toByteArray(Charsets.UTF_8)
             val slice = if (offset >= full.size) ByteArray(0) else full.copyOfRange(offset, full.size)
             gattServer?.sendResponse(device, requestId, android.bluetooth.BluetoothGatt.GATT_SUCCESS, offset, slice)
         }
@@ -209,15 +210,36 @@ class BleEngine(
     // ---------- GATT client (sending side) ----------
     fun sendTest(peer: BlePeer, text: String) {
         log("BLE: connecting to ${peer.token}")
-        peer.device.connectGatt(context, false, ClientCallback(text.take(100)), BluetoothDevice.TRANSPORT_LE)
+        peer.device.connectGatt(context, false, ClientCallback(text.take(100), null), BluetoothDevice.TRANSPORT_LE)
     }
 
-    private inner class ClientCallback(private val text: String) : BluetoothGattCallback() {
+    /** Reads the peer's shared profile (name, optional age) and disconnects. [done] gets null on failure. */
+    fun fetchProfile(peer: BlePeer, done: (String?) -> Unit) {
+        var finished = false
+        fun finish(value: String?) {
+            if (finished) return
+            finished = true
+            handler.post { done(value) }
+        }
+        val gatt = peer.device.connectGatt(context, false, ClientCallback(null) { finish(it) }, BluetoothDevice.TRANSPORT_LE)
+        handler.postDelayed({
+            if (!finished) {
+                finish(null)
+                runCatching { gatt.disconnect(); gatt.close() }
+            }
+        }, 10_000)
+    }
+
+    private inner class ClientCallback(
+        private val text: String?,
+        private val onProfile: ((String?) -> Unit)?
+    ) : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 if (!gatt.requestMtu(185)) gatt.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                if (status != BluetoothGatt.GATT_SUCCESS) log("BLE: disconnected with status $status")
+                if (status != BluetoothGatt.GATT_SUCCESS && text != null) log("BLE: disconnected with status $status")
+                onProfile?.invoke(null)
                 gatt.close()
             }
         }
@@ -239,8 +261,13 @@ class BleEngine(
 
         @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
         override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            val name = characteristic.value?.toString(Charsets.UTF_8) ?: "?"
-            log("BLE: peer profile name = \"$name\"")
+            val name = characteristic.value?.toString(Charsets.UTF_8)
+            onProfile?.invoke(name)
+            if (text == null) {
+                gatt.disconnect()
+                return
+            }
+            log("BLE: peer profile = \"${name?.replace("\n", " / ")}\"")
             val inbox = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_INBOX)
             if (inbox == null) {
                 gatt.disconnect()
