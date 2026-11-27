@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NearMe
@@ -50,7 +51,7 @@ enum class Tab(val label: String, val icon: ImageVector) {
 }
 
 @Composable
-fun MainScreen(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics: () -> Unit) {
+fun MainScreen(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics: () -> Unit, onCredits: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(Tab.Nearby) }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -79,7 +80,7 @@ fun MainScreen(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics:
                 Tab.Nearby -> NearbyTab(profile)
                 Tab.Messages -> InfoTab("Messages", "Private conversations arrive in Milestone 4, once the wireless layer is proven on real devices.")
                 Tab.Groups -> InfoTab("Groups", "Groups arrive in Milestone 5.")
-                Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics)
+                Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits)
             }
         }
     }
@@ -126,7 +127,7 @@ private fun InfoTab(title: String, text: String) {
 }
 
 @Composable
-private fun SettingsTab(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics: () -> Unit) {
+private fun SettingsTab(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics: () -> Unit, onCredits: () -> Unit) {
     val context = LocalContext.current
     val version = remember(context) {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
@@ -147,6 +148,13 @@ private fun SettingsTab(profile: ProfileEntity, onEditProfile: () -> Unit, onDia
             leadingContent = { Icon(Icons.Filled.Bluetooth, null) },
             headlineContent = { Text("Wireless diagnostics") },
             supportingContent = { Text("Test Bluetooth LE, Wi-Fi Direct and Wi-Fi Aware between two phones") }
+        )
+        ListItem(
+            modifier = Modifier.clickable(onClick = onCredits),
+            colors = transparent,
+            leadingContent = { Icon(Icons.Filled.Favorite, null) },
+            headlineContent = { Text("Credits") },
+            supportingContent = { Text("App developed by Sif-eddine Bouziane") }
         )
         ListItem(
             colors = transparent,

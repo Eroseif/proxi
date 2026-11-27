@@ -69,6 +69,9 @@ class WifiDirectEngine(
     fun start(): Boolean {
         if (isRunning) return true
         val mgr = manager ?: run { log("Wi-Fi Direct: not supported on this phone"); return false }
+        if (android.os.Build.VERSION.SDK_INT < 33 &&
+            context.getSystemService(android.location.LocationManager::class.java)?.isLocationEnabled == false
+        ) log("Wi-Fi Direct: WARNING Location is switched OFF - peer discovery needs it on this Android version")
         val ch = mgr.initialize(context, Looper.getMainLooper(), null)
             ?: run { log("Wi-Fi Direct: could not initialise"); return false }
         channel = ch

@@ -20,6 +20,8 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
+import android.location.LocationManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
@@ -61,7 +63,7 @@ class BleEngine(
     var isRunning = false
         private set
 
-    private fun newToken() = ByteArray(8).also { SecureRandom().nextBytes(it) }
+    private fun newToken() = ByteArray(6).also { SecureRandom().nextBytes(it) }
     private fun ByteArray.hex() = joinToString("") { "%02x".format(it) }
 
     fun start(): Boolean {
@@ -71,6 +73,9 @@ class BleEngine(
             log("BLE: Bluetooth is off or unavailable")
             return false
         }
+        if (Build.VERSION.SDK_INT < 31 &&
+            context.getSystemService(LocationManager::class.java)?.isLocationEnabled == false
+        ) log("BLE: WARNING Location is switched OFF - Android 10/11 cannot scan without it")
         isRunning = true
         token = newToken()
         startGattServer()
@@ -108,12 +113,9 @@ class BleEngine(
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
             .addServiceUuid(ParcelUuid(SERVICE_UUID))
-            .build()
-        val scanResponse = AdvertiseData.Builder()
-            .setIncludeDeviceName(false)
             .addManufacturerData(MFG_ID, token)
             .build()
-        adv.startAdvertising(settings, data, scanResponse, advCallback)
+        adv.startAdvertising(settings, data, advCallback)
     }
 
     private val advCallback = object : AdvertiseCallback() {
@@ -143,9 +145,9 @@ class BleEngine(
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val peerToken = result.scanRecord?.getManufacturerSpecificData(MFG_ID) ?: return
-            if (peerToken.contentEquals(token)) return
-            val hex = peerToken.hex()
+            val peerToken = result.scanRecord?.getManufacturerSpecificData(MFG_ID)
+            if (peerToken != null && peerToken.contentEquals(token)) return
+            val hex = peerToken?.hex() ?: ("addr-" + result.device.address)
             val isNew = !peers.containsKey(hex)
             peers[hex] = BlePeer(hex, result.rssi, SystemClock.elapsedRealtime(), result.device)
             if (isNew) log("BLE: found peer $hex (RSSI ${result.rssi} dBm)")
