@@ -18,9 +18,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import app.proxi.data.IdentityStore
 import app.proxi.data.ProfileEntity
 import app.proxi.wireless.DiagnosticsPermissions
 import app.proxi.wireless.NearbyManager
@@ -56,7 +59,11 @@ fun ProxiApp(vm: MainViewModel = viewModel()) {
 @Composable
 private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
     val nav = rememberNavController()
-    LaunchedEffect(profile) { NearbyManager.setProfile(profile.name, profile.age, profile.showAge) }
+    val context = LocalContext.current
+    LaunchedEffect(profile) {
+        val id = IdentityStore.installId(context)
+        NearbyManager.setProfile(id, profile.name, profile.age, profile.showAge)
+    }
     LifecycleEventEffect(Lifecycle.Event.ON_START) { NearbyManager.start() }
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { NearbyManager.stop() }
     NavHost(navController = nav, startDestination = "main") {
@@ -65,7 +72,8 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
                 profile = profile,
                 onEditProfile = { nav.navigate("editProfile") },
                 onDiagnostics = { nav.navigate("diagnostics") },
-                onCredits = { nav.navigate("credits") }
+                onCredits = { nav.navigate("credits") },
+                onOpenChat = { id -> nav.navigate("chat/$id") }
             )
         }
         composable("editProfile") {
@@ -82,5 +90,11 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
             WirelessDiagnosticsScreen(profileName = profile.name, onBack = { nav.popBackStack() })
         }
         composable("credits") { CreditsScreen(onBack = { nav.popBackStack() }) }
+        composable(
+            "chat/{peerId}",
+            arguments = listOf(navArgument("peerId") { type = NavType.StringType })
+        ) { entry ->
+            ChatScreen(peerId = entry.arguments?.getString("peerId") ?: "", onBack = { nav.popBackStack() })
+        }
     }
 }

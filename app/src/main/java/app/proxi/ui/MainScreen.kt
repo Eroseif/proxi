@@ -56,7 +56,13 @@ enum class Tab(val label: String, val icon: ImageVector) {
 }
 
 @Composable
-fun MainScreen(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics: () -> Unit, onCredits: () -> Unit) {
+fun MainScreen(
+    profile: ProfileEntity,
+    onEditProfile: () -> Unit,
+    onDiagnostics: () -> Unit,
+    onCredits: () -> Unit,
+    onOpenChat: (String) -> Unit
+) {
     var tab by rememberSaveable { mutableStateOf(Tab.Nearby) }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -82,8 +88,8 @@ fun MainScreen(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics:
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (tab) {
-                Tab.Nearby -> NearbyTab(profile)
-                Tab.Messages -> InfoTab("Messages", "Private conversations arrive in Milestone 4, once the wireless layer is proven on real devices.")
+                Tab.Nearby -> NearbyTab(onOpenChat)
+                Tab.Messages -> MessagesTab(onOpenChat)
                 Tab.Groups -> InfoTab("Groups", "Groups arrive in Milestone 5.")
                 Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits)
             }
@@ -92,7 +98,7 @@ fun MainScreen(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics:
 }
 
 @Composable
-private fun NearbyTab(profile: ProfileEntity) {
+private fun NearbyTab(onOpenChat: (String) -> Unit) {
     val users by NearbyManager.users.collectAsStateWithLifecycle()
     val btOn by NearbyManager.bluetoothOn.collectAsStateWithLifecycle()
     val scanning by NearbyManager.running.collectAsStateWithLifecycle()
@@ -124,7 +130,7 @@ private fun NearbyTab(profile: ProfileEntity) {
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(14.dp),
+                        Modifier.fillMaxWidth().clickable(enabled = u.peerId != null) { u.peerId?.let(onOpenChat) }.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {

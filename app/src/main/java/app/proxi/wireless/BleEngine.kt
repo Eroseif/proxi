@@ -26,34 +26,45 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class BlePeer(val token: String, val rssi: Int, val lastSeen: Long, val device: BluetoothDevice)
 
 /**
- * BLE discovery (advertise + scan) and a tiny GATT exchange used as the Bluetooth fallback path.
- * Advertised identifier is a random 8-byte token rotated every 15 minutes (no MAC / hardware IDs).
+ * BLE discovery (advertise + scan) and a small GATT link used for profile exchange and messages.
+ * The advertised identifier is a random 6-byte token rotated every 15 minutes (no MAC / hardware IDs).
+ * [onMessage] receives a frame written to our inbox and returns true once it has been safely stored;
+ * only then is the write acknowledged to the sender.
  */
 @SuppressLint("MissingPermission")
 class BleEngine(
     private val context: Context,
     private val log: (String) -> Unit,
     private val onPeers: (List<BlePeer>) -> Unit,
-    private val onMessage: (String) -> Unit
+    private val onMessage: (ByteArray) -> Boolean
 ) {
     companion object {
         val SERVICE_UUID: UUID = UUID.fromString("7d1f0a10-5b6e-4c3a-9f21-8a4d0c5e1b01")
         val CHAR_PROFILE: UUID = UUID.fromString("7d1f0a10-5b6e-4c3a-9f21-8a4d0c5e1b02")
         val CHAR_INBOX: UUID = UUID.fromString("7d1f0a10-5b6e-4c3a-9f21-8a4d0c5e1b03")
+        val CHAR_PROGRESS: UUID = UUID.fromString("7d1f0a10-5b6e-4c3a-9f21-8a4d0c5e1b04")
+        /** Bytes of file data per chunk; a chunk frame is 41 header bytes + data and must stay under 512. */
+        const val CHUNK = 400
         const val MFG_ID = 0xFFFF
         const val ROTATE_MS = 15 * 60 * 1000L
         const val PEER_TIMEOUT_MS = 30_000L
+        const val CLIENT_TIMEOUT_MS = 15_000L
     }
 
     private val manager = context.getSystemService(BluetoothManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
     private val peers = LinkedHashMap<String, BlePeer>()
+    private val prepared = ConcurrentHashMap<String, ByteArrayOutputStream>()
     private var advertiser: BluetoothLeAdvertiser? = null
     private var scanner: BluetoothLeScanner? = null
     private var gattServer: BluetoothGattServer? = null
@@ -61,6 +72,8 @@ class BleEngine(
 
     @Volatile var profileName: String = ""
     @Volatile var profilePayload: String = ""
+    /** Returns "messageId:bytesReceived" for the attachment currently being received. */
+    @Volatile var progressProvider: () -> String = { "" }
     var isRunning = false
         private set
 
@@ -97,6 +110,7 @@ class BleEngine(
         runCatching { advertiser?.stopAdvertising(advCallback) }
         runCatching { gattServer?.close() }
         gattServer = null
+        prepared.clear()
         peers.clear()
         log("BLE: stopped")
     }
@@ -181,6 +195,11 @@ class BleEngine(
                 CHAR_INBOX, BluetoothGattCharacteristic.PROPERTY_WRITE, BluetoothGattCharacteristic.PERMISSION_WRITE
             )
         )
+        service.addCharacteristic(
+            BluetoothGattCharacteristic(
+                CHAR_PROGRESS, BluetoothGattCharacteristic.PROPERTY_READ, BluetoothGattCharacteristic.PERMISSION_READ
+            )
+        )
         server.addService(service)
         gattServer = server
     }
@@ -189,98 +208,261 @@ class BleEngine(
         override fun onCharacteristicReadRequest(
             device: BluetoothDevice, requestId: Int, offset: Int, characteristic: BluetoothGattCharacteristic
         ) {
-            val full = profilePayload.ifEmpty { profileName }.toByteArray(Charsets.UTF_8)
+            val text = if (characteristic.uuid == CHAR_PROGRESS) progressProvider() else profilePayload.ifEmpty { profileName }
+            val full = text.toByteArray(Charsets.UTF_8)
             val slice = if (offset >= full.size) ByteArray(0) else full.copyOfRange(offset, full.size)
-            gattServer?.sendResponse(device, requestId, android.bluetooth.BluetoothGatt.GATT_SUCCESS, offset, slice)
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
         }
 
         override fun onCharacteristicWriteRequest(
             device: BluetoothDevice, requestId: Int, characteristic: BluetoothGattCharacteristic,
             preparedWrite: Boolean, responseNeeded: Boolean, offset: Int, value: ByteArray?
         ) {
-            if (characteristic.uuid == CHAR_INBOX && value != null) {
-                onMessage(String(value, Charsets.UTF_8))
+            if (characteristic.uuid != CHAR_INBOX || value == null) {
+                if (responseNeeded) gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+                return
             }
+            if (preparedWrite) {
+                prepared.getOrPut(device.address) { ByteArrayOutputStream() }.write(value)
+                gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+                return
+            }
+            val ok = onMessage(value)
             if (responseNeeded) {
-                gattServer?.sendResponse(device, requestId, android.bluetooth.BluetoothGatt.GATT_SUCCESS, 0, null)
+                gattServer?.sendResponse(
+                    device, requestId, if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null
+                )
             }
+        }
+
+        override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+            val buffer = prepared.remove(device.address)
+            val ok = if (execute && buffer != null) onMessage(buffer.toByteArray()) else true
+            gattServer?.sendResponse(
+                device, requestId, if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null
+            )
         }
     }
 
     // ---------- GATT client (sending side) ----------
+    /** Reads the peer's shared profile payload. [done] gets null on failure. */
+    fun fetchProfile(peer: BlePeer, done: (String?) -> Unit) =
+        runClient(peer, readProfile = true, frame = null) { ok, profile -> done(if (ok) profile else null) }
+
+    /** Writes one frame to the peer's inbox. [done] gets true only when the peer acknowledged storing it. */
+    fun sendFrame(peer: BlePeer, frame: ByteArray, done: (Boolean) -> Unit) =
+        runClient(peer, readProfile = false, frame = frame) { ok, _ -> done(ok) }
+
     fun sendTest(peer: BlePeer, text: String) {
-        log("BLE: connecting to ${peer.token}")
-        peer.device.connectGatt(context, false, ClientCallback(text.take(100), null), BluetoothDevice.TRANSPORT_LE)
+        log("BLE: sending test to ${peer.token}")
+        sendFrame(peer, text.take(100).toByteArray(Charsets.UTF_8)) { ok ->
+            log(if (ok) "BLE: test message delivered (acknowledged)" else "BLE: test message failed")
+        }
     }
 
-    /** Reads the peer's shared profile (name, optional age) and disconnects. [done] gets null on failure. */
-    fun fetchProfile(peer: BlePeer, done: (String?) -> Unit) {
+    /**
+     * Sends [header] then [file] in numbered chunks over one connection, resuming from the progress
+     * the receiver reports. [done] gets true only when every chunk was acknowledged.
+     */
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    fun sendAttachment(
+        peer: BlePeer, header: ByteArray, id: String, file: File,
+        onProgress: (Int) -> Unit, done: (Boolean) -> Unit
+    ) {
+        val bytes = try { file.readBytes() } catch (e: Exception) { handler.post { done(false) }; return }
+        val idBytes = id.toByteArray(Charsets.US_ASCII)
+        if (idBytes.size != 36) { handler.post { done(false) }; return }
         var finished = false
-        fun finish(value: String?) {
+        var stage = 0 // 0 = header sent, 1 = reading progress, 2 = sending chunks
+        var next = 0
+        var gattRef: BluetoothGatt? = null
+        var watchdog: Runnable? = null
+
+        fun finish(ok: Boolean) {
             if (finished) return
             finished = true
-            handler.post { done(value) }
+            watchdog?.let { handler.removeCallbacks(it) }
+            handler.post { done(ok) }
         }
-        val gatt = peer.device.connectGatt(context, false, ClientCallback(null) { finish(it) }, BluetoothDevice.TRANSPORT_LE)
-        handler.postDelayed({
-            if (!finished) {
-                finish(null)
-                runCatching { gatt.disconnect(); gatt.close() }
+        fun arm() {
+            watchdog?.let {
+                handler.removeCallbacks(it)
+                handler.postDelayed(it, 10_000)
             }
-        }, 10_000)
+        }
+        watchdog = Runnable {
+            if (!finished) {
+                finish(false)
+                runCatching { gattRef?.disconnect(); gattRef?.close() }
+            }
+        }
+
+        fun writeNext(gatt: BluetoothGatt) {
+            val offset = next * CHUNK
+            if (offset >= bytes.size) {
+                finish(true)
+                gatt.disconnect()
+                return
+            }
+            val len = minOf(CHUNK, bytes.size - offset)
+            val buf = ByteBuffer.allocate(41 + len)
+            buf.put('C'.code.toByte())
+            buf.put(idBytes)
+            buf.putInt(next)
+            buf.put(bytes, offset, len)
+            val c = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_INBOX)
+            if (c == null) {
+                finish(false)
+                gatt.disconnect()
+                return
+            }
+            c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            c.value = buf.array()
+            if (!gatt.writeCharacteristic(c)) {
+                finish(false)
+                gatt.disconnect()
+            }
+            arm()
+        }
+
+        val callback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+                    if (!gatt.requestMtu(517)) gatt.discoverServices()
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    finish(false)
+                    gatt.close()
+                }
+            }
+
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                gatt.discoverServices()
+            }
+
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                val c = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_INBOX)
+                if (c == null) {
+                    gatt.disconnect()
+                    return
+                }
+                c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                c.value = header
+                stage = 0
+                arm()
+                gatt.writeCharacteristic(c)
+            }
+
+            override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    finish(false)
+                    gatt.disconnect()
+                    return
+                }
+                arm()
+                if (stage == 0) {
+                    val p = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_PROGRESS)
+                    if (p == null) {
+                        finish(false)
+                        gatt.disconnect()
+                    } else {
+                        stage = 1
+                        gatt.readCharacteristic(p)
+                    }
+                } else if (stage == 2) {
+                    next++
+                    val sent = minOf(bytes.size, next * CHUNK)
+                    handler.post { onProgress(sent) }
+                    writeNext(gatt)
+                }
+            }
+
+            override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    finish(false)
+                    gatt.disconnect()
+                    return
+                }
+                val parts = (characteristic.value?.toString(Charsets.UTF_8) ?: "").split(":")
+                val count = if (parts.size == 2 && parts[0] == id) parts[1].toIntOrNull() ?: 0 else 0
+                next = when {
+                    count == bytes.size -> (bytes.size + CHUNK - 1) / CHUNK
+                    count in 0 until bytes.size && count % CHUNK == 0 -> count / CHUNK
+                    else -> 0
+                }
+                stage = 2
+                arm()
+                writeNext(gatt)
+            }
+        }
+
+        val gatt = peer.device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        gattRef = gatt
+        arm()
     }
 
-    private inner class ClientCallback(
-        private val text: String?,
-        private val onProfile: ((String?) -> Unit)?
-    ) : BluetoothGattCallback() {
-        override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                if (!gatt.requestMtu(185)) gatt.discoverServices()
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                if (status != BluetoothGatt.GATT_SUCCESS && text != null) log("BLE: disconnected with status $status")
-                onProfile?.invoke(null)
-                gatt.close()
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    private fun runClient(peer: BlePeer, readProfile: Boolean, frame: ByteArray?, done: (Boolean, String?) -> Unit) {
+        var finished = false
+        fun finish(ok: Boolean, profile: String?) {
+            if (finished) return
+            finished = true
+            handler.post { done(ok, profile) }
+        }
+
+        val callback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    if (!gatt.requestMtu(517)) gatt.discoverServices()
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    finish(false, null)
+                    gatt.close()
+                }
             }
-        }
 
-        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
-            log("BLE: MTU $mtu")
-            gatt.discoverServices()
-        }
+            override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+                gatt.discoverServices()
+            }
 
-        override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-            val profile = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_PROFILE)
-            if (profile == null) {
-                log("BLE: PROXI service not found (status $status)")
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                val service = gatt.getService(SERVICE_UUID)
+                if (service == null) {
+                    gatt.disconnect()
+                    return
+                }
+                if (readProfile) {
+                    val c = service.getCharacteristic(CHAR_PROFILE)
+                    if (c == null) gatt.disconnect() else gatt.readCharacteristic(c)
+                } else {
+                    val c = service.getCharacteristic(CHAR_INBOX)
+                    if (c == null || frame == null) {
+                        gatt.disconnect()
+                    } else {
+                        c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        c.value = frame
+                        gatt.writeCharacteristic(c)
+                    }
+                }
+            }
+
+            override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                val value = if (status == BluetoothGatt.GATT_SUCCESS) characteristic.value?.toString(Charsets.UTF_8) else null
+                finish(value != null, value)
                 gatt.disconnect()
-                return
             }
-            gatt.readCharacteristic(profile)
+
+            override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+                finish(status == BluetoothGatt.GATT_SUCCESS, null)
+                gatt.disconnect()
+            }
         }
 
-        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
-        override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            val name = characteristic.value?.toString(Charsets.UTF_8)
-            onProfile?.invoke(name)
-            if (text == null) {
-                gatt.disconnect()
-                return
+        val gatt = peer.device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
+        handler.postDelayed({
+            if (!finished) {
+                finish(false, null)
+                runCatching { gatt.disconnect(); gatt.close() }
             }
-            log("BLE: peer profile = \"${name?.replace("\n", " / ")}\"")
-            val inbox = gatt.getService(SERVICE_UUID)?.getCharacteristic(CHAR_INBOX)
-            if (inbox == null) {
-                gatt.disconnect()
-                return
-            }
-            inbox.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-            inbox.value = text.toByteArray(Charsets.UTF_8)
-            gatt.writeCharacteristic(inbox)
-        }
-
-        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-            log(if (status == BluetoothGatt.GATT_SUCCESS) "BLE: test message delivered (acknowledged)" else "BLE: write failed (status $status)")
-            gatt.disconnect()
-        }
+        }, CLIENT_TIMEOUT_MS)
     }
 }

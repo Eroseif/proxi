@@ -25,3 +25,15 @@ Install on both phones, create a profile, Settings -> Wireless diagnostics -> Gr
 3. **Wi-Fi Aware** (only if both report supported): Start on both. Expect "found peer" and a delivered/ACK message.
 4. Tap **Share log** on each phone and send me both logs, plus the phone models and Android versions.
 Android 10-12: Location must be switched on. Turn Wi-Fi on for Direct/Aware.
+
+## Milestone 4 (private text messaging over the Bluetooth link)
+- Nearby tab lists people automatically; tap a person to chat. Messages tab lists conversations (unread count, delete with confirmation).
+- Messages are saved first, then delivered when the other phone is nearby. "Delivered" appears only after the other phone confirms it stored the message. There are no read receipts.
+- Long-press a message: Copy, Delete for me. Duplicates are ignored by message ID.
+- Limits for now: both phones must have PROXI open; messages are NOT yet encrypted or authenticated (Milestone 8); about 380 bytes of text per message over Bluetooth.
+- Upgrading from the first builds resets the local database once (profile must be re-entered).
+
+## Milestone 6 (pictures over the Bluetooth link)
+- In a chat, tap the picture icon, choose a photo, preview it, then Send or Cancel.
+- Pictures are resized (max 1024 px) and compressed, sent in 400-byte numbered chunks, resumed from the receiver's progress if the link drops, and verified with SHA-256 before they are shown. Expect roughly 5-20 seconds per picture over Bluetooth.
+- Tap a picture to open it full screen; "Save to gallery" copies it to Pictures/PROXI. Received pictures otherwise stay in private app storage and are removed when you delete the conversation or message.
