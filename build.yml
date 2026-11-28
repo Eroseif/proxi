@@ -1,0 +1,50 @@
+name: Build PROXI APK
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      KS_B64: ${{ secrets.PROXI_KEYSTORE_BASE64 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Build debug APK
+        run: gradle --no-daemon assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PROXI-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+
+      # Signed release only runs once the keystore secrets exist (see README).
+      - name: Build signed release APK
+        if: env.KS_B64 != ''
+        env:
+          PROXI_KEYSTORE_PASSWORD: ${{ secrets.PROXI_KEYSTORE_PASSWORD }}
+          PROXI_KEY_ALIAS: ${{ secrets.PROXI_KEY_ALIAS }}
+          PROXI_KEY_PASSWORD: ${{ secrets.PROXI_KEY_PASSWORD }}
+        run: |
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/proxi.jks"
+          export PROXI_KEYSTORE_PATH="$RUNNER_TEMP/proxi.jks"
+          gradle --no-daemon assembleRelease
+
+      - uses: actions/upload-artifact@v4
+        if: env.KS_B64 != ''
+        with:
+          name: PROXI-release-apk
+          path: app/build/outputs/apk/release/*.apk
