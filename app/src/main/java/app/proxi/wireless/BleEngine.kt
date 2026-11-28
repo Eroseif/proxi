@@ -10,6 +10,8 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothServerSocket
+import android.bluetooth.BluetoothSocket
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -27,7 +29,15 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
 import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.UUID
@@ -68,10 +78,17 @@ class BleEngine(
     private var advertiser: BluetoothLeAdvertiser? = null
     private var scanner: BluetoothLeScanner? = null
     private var gattServer: BluetoothGattServer? = null
+    private var l2capServer: BluetoothServerSocket? = null
     private var token: ByteArray = newToken()
 
     @Volatile var profileName: String = ""
     @Volatile var profilePayload: String = ""
+    /** L2CAP channel number of our fast data channel (0 = not available); shared with peers in the profile read. */
+    @Volatile var psm: Int = 0
+    /** False in invisible mode: we keep scanning and can send, but do not advertise or accept connections. */
+    @Volatile var visible: Boolean = true
+    /** Handles one incoming fast-channel connection (runs on its own thread). */
+    @Volatile var streamHandler: ((InputStream, OutputStream) -> Unit)? = null
     /** Returns "messageId:bytesReceived" for the attachment currently being received. */
     @Volatile var progressProvider: () -> String = { "" }
     var isRunning = false
@@ -92,8 +109,13 @@ class BleEngine(
         ) log("BLE: WARNING Location is switched OFF - Android 10/11 cannot scan without it")
         isRunning = true
         token = newToken()
-        startGattServer()
-        startAdvertising()
+        if (visible) {
+            startGattServer()
+            startL2capServer()
+            startAdvertising()
+        } else {
+            log("BLE: invisible mode, not advertising")
+        }
         startScan()
         handler.postDelayed(rotate, ROTATE_MS)
         handler.postDelayed(prune, 5_000)
@@ -110,9 +132,21 @@ class BleEngine(
         runCatching { advertiser?.stopAdvertising(advCallback) }
         runCatching { gattServer?.close() }
         gattServer = null
+        runCatching { l2capServer?.close() }
+        l2capServer = null
+        psm = 0
         prepared.clear()
         peers.clear()
         log("BLE: stopped")
+    }
+
+    fun setVisible(value: Boolean) {
+        if (visible == value) return
+        visible = value
+        if (isRunning) {
+            stop()
+            start()
+        }
     }
 
     // ---------- advertising ----------
@@ -208,7 +242,7 @@ class BleEngine(
         override fun onCharacteristicReadRequest(
             device: BluetoothDevice, requestId: Int, offset: Int, characteristic: BluetoothGattCharacteristic
         ) {
-            val text = if (characteristic.uuid == CHAR_PROGRESS) progressProvider() else profilePayload.ifEmpty { profileName }
+            val text = if (characteristic.uuid == CHAR_PROGRESS) progressProvider() else if (profilePayload.isEmpty()) profileName else profilePayload + psm
             val full = text.toByteArray(Charsets.UTF_8)
             val slice = if (offset >= full.size) ByteArray(0) else full.copyOfRange(offset, full.size)
             gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
@@ -258,6 +292,105 @@ class BleEngine(
         sendFrame(peer, text.take(100).toByteArray(Charsets.UTF_8)) { ok ->
             log(if (ok) "BLE: test message delivered (acknowledged)" else "BLE: test message failed")
         }
+    }
+
+    // ---------- L2CAP fast channel (much faster than GATT writes) ----------
+    private fun startL2capServer() {
+        try {
+            val server = manager?.adapter?.listenUsingInsecureL2capChannel() ?: return
+            l2capServer = server
+            psm = server.psm
+            log("BLE: fast data channel ready (PSM $psm)")
+            Thread {
+                try {
+                    while (isRunning) {
+                        val socket = server.accept()
+                        Thread {
+                            try {
+                                streamHandler?.invoke(socket.inputStream, socket.outputStream)
+                            } catch (e: Exception) {
+                                log("BLE: fast channel handler error ${e.message}")
+                            } finally {
+                                runCatching { socket.close() }
+                            }
+                        }.start()
+                    }
+                } catch (e: IOException) {
+                    // server closed on stop()
+                }
+            }.start()
+        } catch (e: Exception) {
+            psm = 0
+            log("BLE: fast channel unavailable (${e.message}); using the slower GATT path")
+        }
+    }
+
+    /**
+     * Sends [header] and then the file bytes over an L2CAP channel. The receiver answers with the byte offset
+     * it already has (resume), and with a final 1 once the file is stored and verified.
+     */
+    fun sendOverL2cap(
+        peer: BlePeer, psm: Int, header: ByteArray, size: Int, file: File,
+        onProgress: (Int) -> Unit, done: (Boolean) -> Unit
+    ) {
+        Thread {
+            var socket: BluetoothSocket? = null
+            val last = AtomicLong(SystemClock.elapsedRealtime())
+            val finished = AtomicBoolean(false)
+            val watchdog = object : Runnable {
+                override fun run() {
+                    if (finished.get()) return
+                    if (SystemClock.elapsedRealtime() - last.get() > 15_000) {
+                        runCatching { socket?.close() }
+                    } else {
+                        handler.postDelayed(this, 3_000)
+                    }
+                }
+            }
+            handler.postDelayed(watchdog, 3_000)
+            var ok = false
+            try {
+                val s = peer.device.createInsecureL2capChannel(psm)
+                socket = s
+                s.connect()
+                last.set(SystemClock.elapsedRealtime())
+                val out = DataOutputStream(s.outputStream)
+                val input = DataInputStream(s.inputStream)
+                out.writeInt(header.size)
+                out.write(header)
+                out.flush()
+                val offset = input.readInt()
+                if (offset < 0 || offset > size) throw IOException("receiver refused")
+                last.set(SystemClock.elapsedRealtime())
+                FileInputStream(file).use { f ->
+                    f.channel.position(offset.toLong())
+                    val buf = ByteArray(8192)
+                    var sent = offset
+                    var reported = offset
+                    while (true) {
+                        val r = f.read(buf)
+                        if (r < 0) break
+                        out.write(buf, 0, r)
+                        sent += r
+                        last.set(SystemClock.elapsedRealtime())
+                        if (sent - reported >= 16_384) {
+                            reported = sent
+                            val p = sent
+                            handler.post { onProgress(p) }
+                        }
+                    }
+                }
+                out.flush()
+                ok = input.readByte().toInt() == 1
+            } catch (e: Exception) {
+                log("BLE: fast channel error: ${e.message}")
+            } finally {
+                finished.set(true)
+                handler.removeCallbacks(watchdog)
+                runCatching { socket?.close() }
+                handler.post { done(ok) }
+            }
+        }.start()
     }
 
     /**

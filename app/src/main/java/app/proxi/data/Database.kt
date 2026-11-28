@@ -34,7 +34,11 @@ data class ContactEntity(
     @PrimaryKey val peerId: String,
     val name: String,
     val age: Int?,
-    val lastSeen: Long
+    val lastSeen: Long,
+    /** Their public key (Base64), learned from their profile or first message. */
+    val publicKey: String? = null,
+    @ColumnInfo(defaultValue = "0") val blocked: Boolean = false,
+    @ColumnInfo(defaultValue = "0") val favourite: Boolean = false
 )
 
 /** status: 0 = waiting to be delivered, 2 = delivered (acknowledged by the other phone). */
@@ -54,7 +58,9 @@ data class MessageEntity(
     /** Bytes transferred so far (sending or receiving). */
     @ColumnInfo(defaultValue = "0") val progress: Int = 0,
     @ColumnInfo(defaultValue = "0") val durationMs: Int = 0,
-    val sha256: String? = null
+    val sha256: String? = null,
+    /** Base64 key that decrypts the received/sent file blob. */
+    val fileKey: String? = null
 )
 
 data class UnreadRow(val peerId: String, val count: Int)
@@ -89,7 +95,8 @@ interface ChatDao {
     @Query("SELECT * FROM messages WHERE peerId = :peerId ORDER BY timestamp ASC")
     fun observeChat(peerId: String): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE fromMe = 1 AND status = 0 ORDER BY timestamp ASC")
+    /** status 0 = waiting to be delivered, 5 = waiting to be deleted on the other phone. */
+    @Query("SELECT * FROM messages WHERE fromMe = 1 AND status IN (0, 5) ORDER BY timestamp ASC")
     suspend fun pendingOutgoing(): List<MessageEntity>
 
     @Query("UPDATE messages SET status = :status WHERE id = :id")
@@ -123,6 +130,21 @@ interface ChatDao {
     @Query("SELECT filePath FROM messages WHERE peerId = :peerId AND filePath IS NOT NULL")
     suspend fun filesForPeer(peerId: String): List<String>
 
+    @Query("UPDATE contacts SET blocked = :value WHERE peerId = :peerId")
+    suspend fun setBlocked(peerId: String, value: Boolean)
+
+    @Query("UPDATE contacts SET favourite = :value WHERE peerId = :peerId")
+    suspend fun setFavourite(peerId: String, value: Boolean)
+
+    @Query("SELECT * FROM messages WHERE kind = 0 AND text LIKE '%' || :q || '%' ORDER BY timestamp DESC LIMIT 50")
+    fun searchMessages(q: String): Flow<List<MessageEntity>>
+
+    @Query("DELETE FROM messages")
+    suspend fun deleteAllMessages()
+
+    @Query("SELECT id FROM messages WHERE peerId = :peerId")
+    suspend fun idsForPeer(peerId: String): List<String>
+
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun deleteMessage(id: String)
 
@@ -132,7 +154,7 @@ interface ChatDao {
 
 @Database(
     entities = [ProfileEntity::class, ContactEntity::class, MessageEntity::class],
-    version = 3,
+    version = 5,
     exportSchema = false
 )
 abstract class ProxiDatabase : RoomDatabase() {
@@ -146,7 +168,7 @@ abstract class ProxiDatabase : RoomDatabase() {
         fun get(context: Context): ProxiDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext, ProxiDatabase::class.java, "proxi.db"
-            ).addMigrations(MIGRATION_2_3).fallbackToDestructiveMigration().build().also { instance = it }
+            ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).fallbackToDestructiveMigration().build().also { instance = it }
         }
     }
 }
@@ -159,5 +181,19 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
         db.execSQL("ALTER TABLE messages ADD COLUMN progress INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE messages ADD COLUMN durationMs INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE messages ADD COLUMN sha256 TEXT")
+    }
+}
+
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE contacts ADD COLUMN publicKey TEXT")
+        db.execSQL("ALTER TABLE messages ADD COLUMN fileKey TEXT")
+    }
+}
+
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE contacts ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE contacts ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0")
     }
 }

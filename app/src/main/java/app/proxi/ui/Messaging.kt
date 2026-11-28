@@ -1,10 +1,14 @@
 package app.proxi.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
+import android.util.Base64
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -40,6 +44,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -50,6 +58,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,16 +79,24 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
+import app.proxi.crypto.Crypto
 import app.proxi.data.ContactEntity
 import app.proxi.data.MessageEntity
 import app.proxi.data.ProxiDatabase
+import app.proxi.data.SettingsStore
+import app.proxi.translate.TranslationService
+import app.proxi.translate.TranslationUi
 import app.proxi.ui.theme.BubbleGrey
 import app.proxi.wireless.NearbyManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -88,6 +105,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -98,8 +116,8 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
-/** Largest message text (UTF-8 bytes) that fits one Bluetooth write. */
-private const val MAX_TEXT_BYTES = 380
+/** Largest message text (UTF-8 bytes) that fits one encrypted Bluetooth write. */
+private const val MAX_TEXT_BYTES = 200
 
 private val timeFmt = DateTimeFormatter.ofPattern("HH:mm")
 private fun formatTime(ms: Long): String = Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(timeFmt)
@@ -108,6 +126,19 @@ private fun previewText(m: MessageEntity): String = when (m.kind) {
     1 -> "\uD83D\uDCF7 Photo"
     2 -> "\uD83C\uDFA4 Voice message"
     else -> m.text
+}
+
+/** Encrypts a file for sending; returns blob size, blob SHA-256 and the Base64 key. The blob is kept in the outbox until delivered. */
+private fun prepareBlob(context: Context, msgId: String, plain: ByteArray): Triple<Int, String, String> {
+    val (blob, key) = Crypto.encryptFile(plain)
+    val dir = File(context.filesDir, "outbox").apply { mkdirs() }
+    File(dir, "$msgId.enc").writeBytes(blob)
+    val sha = MessageDigest.getInstance("SHA-256").digest(blob).joinToString("") { "%02x".format(it) }
+    return Triple(blob.size, sha, Base64.encodeToString(key, Base64.NO_WRAP))
+}
+
+private fun deleteOutbox(context: Context, id: String) {
+    runCatching { File(File(context.filesDir, "outbox"), "$id.enc").delete() }
 }
 
 private fun deleteFiles(paths: List<String>) {
@@ -131,27 +162,44 @@ private fun saveToGallery(context: Context, path: String): Boolean {
     }
 }
 
-data class ConversationRow(val peerId: String, val name: String, val last: MessageEntity, val unread: Int)
+data class ConversationRow(val peerId: String, val name: String, val last: MessageEntity, val unread: Int, val favourite: Boolean)
+data class MessageHit(val peerId: String, val name: String, val message: MessageEntity)
 
 class MessagesViewModel(app: Application) : AndroidViewModel(app) {
     private val dao = ProxiDatabase.get(app).chatDao()
+    val query = MutableStateFlow("")
 
     val rows: StateFlow<List<ConversationRow>> = combine(
-        dao.observeLastMessages(), dao.observeContacts(), dao.observeUnread()
-    ) { last, contacts, unread ->
+        dao.observeLastMessages(), dao.observeContacts(), dao.observeUnread(), query
+    ) { last, contacts, unread, q ->
+        val needle = q.trim()
         last.map { m ->
+            val c = contacts.firstOrNull { it.peerId == m.peerId }
             ConversationRow(
                 peerId = m.peerId,
-                name = contacts.firstOrNull { it.peerId == m.peerId }?.name ?: "Unknown",
+                name = c?.name ?: "Unknown",
                 last = m,
-                unread = unread.firstOrNull { it.peerId == m.peerId }?.count ?: 0
+                unread = unread.firstOrNull { it.peerId == m.peerId }?.count ?: 0,
+                favourite = c?.favourite == true
             )
+        }.filter { needle.isEmpty() || it.name.contains(needle, ignoreCase = true) }
+            .sortedWith(compareByDescending<ConversationRow> { it.favourite }.thenByDescending { it.last.timestamp })
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** Messages whose text contains the search words (searched on this phone only). */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val hits: StateFlow<List<MessageHit>> = query.flatMapLatest { q ->
+        val needle = q.trim()
+        if (needle.length < 2) flowOf(emptyList())
+        else combine(dao.searchMessages(needle), dao.observeContacts()) { msgs, contacts ->
+            msgs.map { m -> MessageHit(m.peerId, contacts.firstOrNull { it.peerId == m.peerId }?.name ?: "Unknown", m) }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     fun deleteConversation(peerId: String) {
         viewModelScope.launch(Dispatchers.IO) {
             deleteFiles(dao.filesForPeer(peerId))
+            dao.idsForPeer(peerId).forEach { deleteOutbox(getApplication<Application>(), it) }
             dao.deleteConversation(peerId)
         }
     }
@@ -161,6 +209,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val dao = ProxiDatabase.get(app).chatDao()
     private val peer = MutableStateFlow("")
     val error = MutableStateFlow<String?>(null)
+    val translation = MutableStateFlow<TranslationUi?>(null)
+    private var translateJob: Job? = null
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val messages: StateFlow<List<MessageEntity>> = peer
@@ -205,11 +255,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val dir = File(context.filesDir, "media").apply { mkdirs() }
                 val file = File(dir, "$msgId.jpg")
                 file.writeBytes(data)
-                val sha = MessageDigest.getInstance("SHA-256").digest(data).joinToString("") { "%02x".format(it) }
+                val (blobSize, sha, keyB64) = prepareBlob(context, msgId, data)
                 dao.insertMessage(
                     MessageEntity(
                         msgId, peerId, true, "", System.currentTimeMillis(), 0, true,
-                        kind = 1, filePath = file.absolutePath, sizeBytes = data.size, progress = 0, durationMs = 0, sha256 = sha
+                        kind = 1, filePath = file.absolutePath, sizeBytes = blobSize, progress = 0, durationMs = 0,
+                        sha256 = sha, fileKey = keyB64
                     )
                 )
                 NearbyManager.pump()
@@ -217,6 +268,76 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 error.value = "Could not read that picture"
             }
         }
+    }
+
+    fun sendVoice(file: File, durationMs: Int) {
+        val peerId = peer.value
+        if (peerId.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val context = getApplication<Application>()
+                val data = file.readBytes()
+                val (blobSize, sha, keyB64) = prepareBlob(context, file.nameWithoutExtension, data)
+                dao.insertMessage(
+                    MessageEntity(
+                        file.nameWithoutExtension, peerId, true, "", System.currentTimeMillis(), 0, true,
+                        kind = 2, filePath = file.absolutePath, sizeBytes = blobSize, progress = 0,
+                        durationMs = durationMs, sha256 = sha, fileKey = keyB64
+                    )
+                )
+                NearbyManager.pump()
+            } catch (e: Exception) {
+                error.value = "Could not send the voice message"
+            }
+        }
+    }
+
+    fun toggleFavourite() {
+        val id = peer.value
+        if (id.isEmpty()) return
+        val now = contact.value?.favourite == true
+        viewModelScope.launch(Dispatchers.IO) { dao.setFavourite(id, !now) }
+    }
+
+    fun blockUser(onDone: () -> Unit) {
+        val id = peer.value
+        if (id.isEmpty()) return
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { dao.setBlocked(id, true) }
+            onDone()
+        }
+    }
+
+    /** Delivered messages need an acknowledged request; undelivered ones just disappear here. */
+    fun deleteForEveryone(m: MessageEntity) {
+        if (m.status == 2) {
+            viewModelScope.launch(Dispatchers.IO) {
+                dao.setStatus(m.id, 5)
+                NearbyManager.pump()
+            }
+        } else {
+            deleteMessage(m)
+        }
+    }
+
+    /** Manual translation of exactly one message; nothing else is translated and the message itself is never changed. */
+    fun translate(m: MessageEntity) {
+        translateJob?.cancel()
+        translation.value = TranslationUi.Loading
+        translateJob = viewModelScope.launch {
+            val context = getApplication<Application>()
+            val prefs = SettingsStore.translationFlow(context).first()
+            translation.value = if (!prefs.enabled) {
+                TranslationUi.Failed("Translation is turned off. You can turn it on in Settings, Translation.")
+            } else {
+                TranslationService.translate(context, m.text, prefs.target.ifEmpty { TranslationService.defaultTarget() })
+            }
+        }
+    }
+
+    fun closeTranslation() {
+        translateJob?.cancel()
+        translation.value = null
     }
 
     fun markRead() {
@@ -228,6 +349,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun deleteMessage(m: MessageEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             m.filePath?.let { deleteFiles(listOf(it)) }
+            deleteOutbox(getApplication<Application>(), m.id)
             dao.deleteMessage(m.id)
         }
     }
@@ -237,6 +359,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (id.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             deleteFiles(dao.filesForPeer(id))
+            dao.idsForPeer(id).forEach { deleteOutbox(getApplication<Application>(), it) }
             dao.deleteConversation(id)
         }
     }
@@ -248,14 +371,24 @@ private const val DELETE_TEXT =
 @Composable
 fun MessagesTab(onOpenChat: (String) -> Unit, vm: MessagesViewModel = viewModel()) {
     val rows by vm.rows.collectAsStateWithLifecycle()
+    val hits by vm.hits.collectAsStateWithLifecycle()
+    val query by vm.query.collectAsStateWithLifecycle()
     var toDelete by remember { mutableStateOf<ConversationRow?>(null) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
         Text("Messages", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 20.dp, bottom = 12.dp))
-        if (rows.isEmpty()) {
+        OutlinedTextField(
+            value = query,
+            onValueChange = { vm.query.value = it },
+            placeholder = { Text("Search conversations and messages") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        if (rows.isEmpty() && hits.isEmpty()) {
             Text(
-                "No conversations yet. Open the Nearby tab and tap someone to start chatting.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                if (query.isBlank()) "No conversations yet. Open the Nearby tab and tap someone to start chatting." else "Nothing found.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 12.dp)
             )
         }
         LazyColumn(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -267,7 +400,7 @@ fun MessagesTab(onOpenChat: (String) -> Unit, vm: MessagesViewModel = viewModel(
                 ) {
                     Avatar(null, r.name, 48.dp)
                     Column(Modifier.weight(1f)) {
-                        Text(r.name, style = MaterialTheme.typography.titleMedium)
+                        Text((if (r.favourite) "\u2605 " else "") + r.name, style = MaterialTheme.typography.titleMedium)
                         Text(
                             (if (r.last.fromMe) "You: " else "") + previewText(r.last),
                             maxLines = 1,
@@ -284,6 +417,17 @@ fun MessagesTab(onOpenChat: (String) -> Unit, vm: MessagesViewModel = viewModel(
                         }
                     }
                     IconButton(onClick = { toDelete = r }) { Icon(Icons.Filled.Delete, "Delete conversation") }
+                }
+            }
+            if (hits.isNotEmpty()) {
+                item {
+                    Text("Messages matching your search", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 16.dp, bottom = 4.dp))
+                }
+                items(hits, key = { "hit-" + it.message.id }) { h ->
+                    Column(Modifier.fillMaxWidth().clickable { onOpenChat(h.peerId) }.padding(vertical = 8.dp)) {
+                        Text(h.name, style = MaterialTheme.typography.labelLarge)
+                        Text(h.message.text, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
         }
@@ -304,17 +448,77 @@ fun MessagesTab(onOpenChat: (String) -> Unit, vm: MessagesViewModel = viewModel(
 fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel()) {
     LaunchedEffect(peerId) { vm.setPeer(peerId) }
     val context = LocalContext.current
+    // While this chat is open: no notification for it, and clear any existing one.
+    DisposableEffect(peerId) {
+        NearbyManager.activeChat = peerId
+        NotificationManagerCompat.from(context).cancel(peerId.hashCode())
+        onDispose { if (NearbyManager.activeChat == peerId) NearbyManager.activeChat = null }
+    }
     val messages by vm.messages.collectAsStateWithLifecycle()
     val contact by vm.contact.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
+    val translation by vm.translation.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var confirmDelete by remember { mutableStateOf(false) }
     var previewUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     var viewing by remember { mutableStateOf<MessageEntity?>(null) }
+    var showSecurity by remember { mutableStateOf(false) }
+    var overflow by remember { mutableStateOf(false) }
+    var confirmBlock by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
     val name = contact?.name ?: "Chat"
     val tooLong = input.toByteArray(Charsets.UTF_8).size > MAX_TEXT_BYTES
+
+    val recorder = remember { VoiceRecorder(context) }
+    var recording by remember { mutableStateOf(false) }
+    var willCancel by remember { mutableStateOf(false) }
+    var elapsedMs by remember { mutableStateOf(0) }
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) Toast.makeText(context, "Microphone permission is needed for voice messages", Toast.LENGTH_SHORT).show()
+    }
+    val finishRecording: (Boolean) -> Unit = { send ->
+        if (recording) {
+            recording = false
+            willCancel = false
+            if (send) {
+                val result = recorder.stop()
+                if (result != null) vm.sendVoice(result.first, result.second)
+                else Toast.makeText(context, "Hold the button longer to record", Toast.LENGTH_SHORT).show()
+            } else {
+                recorder.cancel()
+            }
+        }
+    }
+    val startRecording: () -> Boolean = {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            false
+        } else if (recorder.start(UUID.randomUUID().toString()) { finishRecording(true) }) {
+            VoicePlayer.stop()
+            recording = true
+            elapsedMs = 0
+            true
+        } else {
+            Toast.makeText(context, "Could not start recording", Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
+    LaunchedEffect(recording) {
+        if (recording) {
+            val t0 = SystemClock.elapsedRealtime()
+            while (true) {
+                elapsedMs = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtMost(MAX_VOICE_MS)
+                delay(100)
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            recorder.cancel()
+            VoicePlayer.stop()
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) previewUri = uri
@@ -336,7 +540,17 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             Avatar(null, name, 40.dp)
             Text(name, Modifier.weight(1f).padding(start = 12.dp), style = MaterialTheme.typography.titleMedium)
-            IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Filled.Delete, "Delete conversation") }
+            IconButton(onClick = { vm.toggleFavourite() }) {
+                Icon(if (contact?.favourite == true) Icons.Filled.Star else Icons.Filled.StarBorder, "Favourite")
+            }
+            IconButton(onClick = { showSecurity = true }) { Icon(Icons.Filled.Lock, "Encryption details") }
+            Box {
+                IconButton(onClick = { overflow = true }) { Icon(Icons.Filled.MoreVert, "More") }
+                DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }) {
+                    DropdownMenuItem(text = { Text("Block user") }, onClick = { overflow = false; confirmBlock = true })
+                    DropdownMenuItem(text = { Text("Delete conversation") }, onClick = { overflow = false; confirmDelete = true })
+                }
+            }
         }
         LazyColumn(
             state = listState,
@@ -349,10 +563,13 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
                     m,
                     onCopy = { clipboard.setText(AnnotatedString(m.text)) },
                     onDelete = { vm.deleteMessage(m) },
+                    onDeleteEveryone = { vm.deleteForEveryone(m) },
+                    onTranslate = { vm.translate(m) },
                     onOpenImage = { viewing = m }
                 )
             }
         }
+        translation?.let { TranslationPanel(it, onClose = { vm.closeTranslation() }) }
         if (tooLong) {
             Text(
                 "Too long to send over Bluetooth. Please shorten the message.",
@@ -366,20 +583,45 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            IconButton(onClick = {
+            IconButton(enabled = !recording, onClick = {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }) { Icon(Icons.Filled.AddPhotoAlternate, "Send picture") }
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                placeholder = { Text("Message") },
-                maxLines = 4,
-                modifier = Modifier.weight(1f)
-            )
-            IconButton(
-                enabled = input.isNotBlank() && !tooLong,
-                onClick = { vm.send(input); input = "" }
-            ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
+            if (recording) {
+                Row(
+                    Modifier.weight(1f).padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(Modifier.size(10.dp).clip(CircleShape).background(MaterialTheme.colorScheme.error))
+                    Text("${formatDuration(elapsedMs)} / 0:30")
+                    Text(
+                        if (willCancel) "Release to cancel" else "\u2190 Slide left to cancel",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = { Text("Message") },
+                    maxLines = 4,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            if (input.isBlank() || recording) {
+                HoldToRecordButton(
+                    recording = recording,
+                    onStart = startRecording,
+                    onSlide = { willCancel = it },
+                    onEnd = { cancelled -> finishRecording(!cancelled) }
+                )
+            } else {
+                IconButton(
+                    enabled = !tooLong,
+                    onClick = { vm.send(input); input = "" }
+                ) { Icon(Icons.AutoMirrored.Filled.Send, "Send") }
+            }
         }
     }
 
@@ -432,6 +674,34 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
         }
     }
 
+    if (showSecurity) {
+        fun grouped(id: String) = id.chunked(4).joinToString(" ")
+        AlertDialog(
+            onDismissRequest = { showSecurity = false },
+            title = { Text("End-to-end encrypted") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Messages, pictures and voice messages are encrypted on your phone and can only be read by this person. To be sure you are talking to the right person, compare these codes in person.")
+                    Text("Their code:", style = MaterialTheme.typography.labelMedium)
+                    Text(grouped(peerId))
+                    Text("Your code:", style = MaterialTheme.typography.labelMedium)
+                    Text(grouped(NearbyManager.myId))
+                }
+            },
+            confirmButton = { TextButton(onClick = { showSecurity = false }) { Text("Close") } }
+        )
+    }
+
+    if (confirmBlock) {
+        AlertDialog(
+            onDismissRequest = { confirmBlock = false },
+            title = { Text("Block this user?") },
+            text = { Text("You will not receive their messages and they will not appear in Nearby. You can unblock them in Settings, Privacy.") },
+            confirmButton = { TextButton(onClick = { confirmBlock = false; vm.blockUser { onBack() } }) { Text("Block") } },
+            dismissButton = { TextButton(onClick = { confirmBlock = false }) { Text("Cancel") } }
+        )
+    }
+
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
@@ -472,10 +742,18 @@ private fun ImageContent(m: MessageEntity, onOpen: () -> Unit) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(m: MessageEntity, onCopy: () -> Unit, onDelete: () -> Unit, onOpenImage: () -> Unit) {
+private fun MessageBubble(
+    m: MessageEntity,
+    onCopy: () -> Unit,
+    onDelete: () -> Unit,
+    onDeleteEveryone: () -> Unit,
+    onTranslate: () -> Unit,
+    onOpenImage: () -> Unit
+) {
     var menu by remember { mutableStateOf(false) }
     val pct = if (m.sizeBytes > 0) m.progress * 100 / m.sizeBytes else 0
     val statusText = when {
+        m.fromMe && m.status == 5 -> "Deleting for everyone... waiting for them to be nearby"
         m.fromMe && m.status == 2 -> "Delivered"
         m.fromMe && m.status == 3 -> "Failed"
         m.fromMe && m.kind != 0 && m.progress > 0 -> "Sending $pct%"
@@ -494,7 +772,7 @@ private fun MessageBubble(m: MessageEntity, onCopy: () -> Unit, onDelete: () -> 
         ) {
             when (m.kind) {
                 1 -> ImageContent(m, onOpenImage)
-                2 -> Text("\uD83C\uDFA4 Voice message")
+                2 -> VoiceContent(m)
                 else -> Text(m.text)
             }
             Text(
@@ -504,7 +782,11 @@ private fun MessageBubble(m: MessageEntity, onCopy: () -> Unit, onDelete: () -> 
             )
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 if (m.kind == 0) DropdownMenuItem(text = { Text("Copy") }, onClick = { onCopy(); menu = false })
+                if (m.kind == 0) DropdownMenuItem(text = { Text("Translate") }, onClick = { onTranslate(); menu = false })
                 DropdownMenuItem(text = { Text("Delete for me") }, onClick = { onDelete(); menu = false })
+                if (m.fromMe && m.status != 5) {
+                    DropdownMenuItem(text = { Text("Delete for everyone") }, onClick = { onDeleteEveryone(); menu = false })
+                }
             }
         }
     }

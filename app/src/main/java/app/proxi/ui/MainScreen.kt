@@ -16,8 +16,11 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NearMe
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Translate
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.OutlinedTextField
@@ -45,7 +48,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.proxi.data.NotifPrefs
 import app.proxi.data.ProfileEntity
+import app.proxi.data.SettingsStore
 import app.proxi.wireless.NearbyManager
 
 enum class Tab(val label: String, val icon: ImageVector) {
@@ -61,6 +66,9 @@ fun MainScreen(
     onEditProfile: () -> Unit,
     onDiagnostics: () -> Unit,
     onCredits: () -> Unit,
+    onNotifications: () -> Unit,
+    onPrivacy: () -> Unit,
+    onTranslation: () -> Unit,
     onOpenChat: (String) -> Unit
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.Nearby) }
@@ -91,7 +99,7 @@ fun MainScreen(
                 Tab.Nearby -> NearbyTab(onOpenChat)
                 Tab.Messages -> MessagesTab(onOpenChat)
                 Tab.Groups -> InfoTab("Groups", "Groups arrive in Milestone 5.")
-                Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits)
+                Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits, onNotifications, onPrivacy, onTranslation)
             }
         }
     }
@@ -99,6 +107,7 @@ fun MainScreen(
 
 @Composable
 private fun NearbyTab(onOpenChat: (String) -> Unit) {
+    val appPrefs by SettingsStore.flow(LocalContext.current).collectAsStateWithLifecycle(NotifPrefs())
     val users by NearbyManager.users.collectAsStateWithLifecycle()
     val btOn by NearbyManager.bluetoothOn.collectAsStateWithLifecycle()
     val scanning by NearbyManager.running.collectAsStateWithLifecycle()
@@ -107,6 +116,13 @@ private fun NearbyTab(onOpenChat: (String) -> Unit) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Nearby", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 20.dp))
+        if (appPrefs.invisible) {
+            Text(
+                "Invisible mode is on: other people cannot find you. You can still message people you have chatted with when they are nearby.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
         Text(
             when {
                 !btOn -> "Bluetooth is off. Turn it on to find people nearby."
@@ -136,7 +152,7 @@ private fun NearbyTab(onOpenChat: (String) -> Unit) {
                     ) {
                         Avatar(null, u.name, 48.dp)
                         Column(Modifier.weight(1f)) {
-                            Text(u.name + (u.age?.let { ", $it" } ?: ""), style = MaterialTheme.typography.titleMedium)
+                            Text((if (u.favourite) "\u2605 " else "") + u.name + (u.age?.let { ", $it" } ?: ""), style = MaterialTheme.typography.titleMedium)
                             Text(u.status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                         }
                         Text(
@@ -164,7 +180,15 @@ private fun InfoTab(title: String, text: String) {
 }
 
 @Composable
-private fun SettingsTab(profile: ProfileEntity, onEditProfile: () -> Unit, onDiagnostics: () -> Unit, onCredits: () -> Unit) {
+private fun SettingsTab(
+    profile: ProfileEntity,
+    onEditProfile: () -> Unit,
+    onDiagnostics: () -> Unit,
+    onCredits: () -> Unit,
+    onNotifications: () -> Unit,
+    onPrivacy: () -> Unit,
+    onTranslation: () -> Unit
+) {
     val context = LocalContext.current
     val version = remember(context) {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "?"
@@ -178,6 +202,27 @@ private fun SettingsTab(profile: ProfileEntity, onEditProfile: () -> Unit, onDia
             leadingContent = { Icon(Icons.Filled.Person, null) },
             headlineContent = { Text("Edit profile") },
             supportingContent = { Text(profile.name) }
+        )
+        ListItem(
+            modifier = Modifier.clickable(onClick = onNotifications),
+            colors = transparent,
+            leadingContent = { Icon(Icons.Filled.Notifications, null) },
+            headlineContent = { Text("Notifications") },
+            supportingContent = { Text("Messages, sound, vibration and background mode") }
+        )
+        ListItem(
+            modifier = Modifier.clickable(onClick = onTranslation),
+            colors = transparent,
+            leadingContent = { Icon(Icons.Filled.Translate, null) },
+            headlineContent = { Text("Translation") },
+            supportingContent = { Text("Turn on or off and choose your language") }
+        )
+        ListItem(
+            modifier = Modifier.clickable(onClick = onPrivacy),
+            colors = transparent,
+            leadingContent = { Icon(Icons.Filled.Lock, null) },
+            headlineContent = { Text("Privacy") },
+            supportingContent = { Text("Invisible mode, blocked users, clear message history") }
         )
         ListItem(
             modifier = Modifier.clickable(onClick = onDiagnostics),

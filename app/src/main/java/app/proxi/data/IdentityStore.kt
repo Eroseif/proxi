@@ -1,27 +1,14 @@
 package app.proxi.data
 
 import android.content.Context
-import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.stringPreferencesKey
-import androidx.datastore.preferences.preferencesDataStore
-import kotlinx.coroutines.flow.first
-import java.security.SecureRandom
-
-private val Context.proxiPrefs by preferencesDataStore("proxi_prefs")
+import app.proxi.crypto.Crypto
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
- * Random installation identity. Never derived from IMEI, serial numbers or
- * Bluetooth MAC addresses. (Rotating discovery IDs are generated per session in the wireless layer.)
+ * The installation identity is the ID derived from this phone's public key (see Crypto).
+ * It is random, never derived from IMEI, serial numbers or Bluetooth MAC addresses.
  */
 object IdentityStore {
-    private val KEY = stringPreferencesKey("install_id")
-
-    suspend fun installId(context: Context): String {
-        val prefs = context.applicationContext.proxiPrefs
-        prefs.data.first()[KEY]?.let { return it }
-        val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val id = bytes.joinToString("") { "%02x".format(it) }
-        prefs.edit { it[KEY] = id }
-        return id
-    }
+    suspend fun installId(context: Context): String = withContext(Dispatchers.IO) { Crypto.identity(context).id }
 }

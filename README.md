@@ -37,3 +37,36 @@ Android 10-12: Location must be switched on. Turn Wi-Fi on for Direct/Aware.
 - In a chat, tap the picture icon, choose a photo, preview it, then Send or Cancel.
 - Pictures are resized (max 1024 px) and compressed, sent in 400-byte numbered chunks, resumed from the receiver's progress if the link drops, and verified with SHA-256 before they are shown. Expect roughly 5-20 seconds per picture over Bluetooth.
 - Tap a picture to open it full screen; "Save to gallery" copies it to Pictures/PROXI. Received pictures otherwise stay in private app storage and are removed when you delete the conversation or message.
+
+## Faster pictures (L2CAP fast channel)
+Each phone now opens a Bluetooth LE L2CAP data channel (Android 10+) and shares its channel number in the profile it gives nearby phones. Pictures go over that channel in one stream (typically 10x or more faster than GATT writes), with resume and SHA-256 verification. If the fast channel is unavailable or fails, PROXI falls back to the slower GATT chunk path automatically. The log says which path was used.
+
+## Milestone 7 (voice messages)
+- Hold the microphone button (shown when the message box is empty) to record, release to send, slide left and release to cancel. Recording stops and sends automatically at 30 seconds; very short taps are discarded.
+- Recorded as mono Opus (Ogg) at 24 kbit/s where the phone supports it (AAC otherwise), so a 30 s message is under 100 KB and uses the same fast channel, resume and SHA-256 verification as pictures.
+- Tap play/pause on a voice bubble; one message plays at a time. The microphone permission is asked the first time you hold the button.
+
+## Notifications and background mode
+- Local notifications for incoming private messages, pictures and voice messages (no push server). Tapping one opens that chat. No notification while you are looking at that chat.
+- Settings -> Notifications: on/off, sound, vibration (independent), and an optional Background mode (foreground service with a small permanent notification) that keeps receiving while the app is closed. Off by default; uses more battery.
+- Android 13+ asks for the notification permission once; the app works without it.
+
+## Milestone 8 (end-to-end encryption)
+- Each phone creates a P-256 identity key on first launch (private key stored encrypted by an Android Keystore key). A person's ID is the hash of their public key, so nobody can claim an ID without the matching key.
+- Every text message and every file key is sealed to the recipient with ECDH (ephemeral + identity keys) -> HKDF-SHA256 -> AES-256-GCM. Pictures and voice are encrypted as a separate blob (random AES-256-GCM key) and verified by SHA-256 before decryption. Plain, unauthenticated frames are refused.
+- The lock icon in a chat shows both codes (fingerprints) to compare in person.
+- Limits: no double ratchet / forward secrecy against later theft of a long-term key; messages are limited to about 200 bytes of text over Bluetooth; upgrading creates a NEW identity, so chats from older builds cannot be continued (delete them).
+- This implementation has not had an independent security review.
+
+## Milestone 10 (extras)
+- **Invisible mode** (Settings -> Privacy): stops advertising and closes the servers, so nobody new can find you; you can still scan and message people you have chatted with.
+- **Block / unblock**: chat menu -> Block user. Blocked people vanish from Nearby, their messages are refused, and nothing is sent to them. Unblock in Settings -> Privacy.
+- **Favourites**: star in a chat; favourites sort first in Nearby and Messages.
+- **Search**: Messages tab searches conversation names and message text on this phone.
+- **Delete for everyone**: long-press your delivered message. It is removed on your phone only after the other phone acknowledges the request; until then it shows as pending. Only the sender can delete their own messages.
+- **Clear message history** (Settings -> Privacy): deletes all messages and media on this phone.
+
+## Milestone 9 (manual translation)
+- Long-press a text message -> Translate. The language is detected, the message is translated into your chosen language and shown in a bottom pop-up ("French -> English", the translation, and a Close Translation button). The original message is never changed, only that one message is translated, and nothing is ever translated automatically.
+- Settings -> Translation: enable/disable and choose your language (remembered).
+- Runs on the phone with Google ML Kit. Internet is needed only the first time a language is used (language pack download, about 30 MB); the app says so clearly when offline. Message text is never sent to a server. This is the only feature that uses the INTERNET permission.

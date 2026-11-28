@@ -1,5 +1,10 @@
 package app.proxi.ui
 
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
@@ -10,10 +15,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -23,10 +30,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import app.proxi.data.IdentityStore
+import app.proxi.data.NotifPrefs
 import app.proxi.data.ProfileEntity
+import app.proxi.data.SettingsStore
 import app.proxi.wireless.DiagnosticsPermissions
 import app.proxi.wireless.NearbyManager
+import app.proxi.wireless.NearbyService
 import app.proxi.wireless.WirelessDiagnosticsScreen
 
 @Composable
@@ -60,12 +69,37 @@ fun ProxiApp(vm: MainViewModel = viewModel()) {
 private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
     val nav = rememberNavController()
     val context = LocalContext.current
+    val prefs by SettingsStore.flow(context).collectAsStateWithLifecycle(NotifPrefs())
+    val backgroundOn by rememberUpdatedState(prefs.background)
+    val openChat by IntentRouter.chat.collectAsStateWithLifecycle()
+
     LaunchedEffect(profile) {
-        val id = IdentityStore.installId(context)
-        NearbyManager.setProfile(id, profile.name, profile.age, profile.showAge)
+        NearbyManager.setProfile(profile.name, profile.age, profile.showAge)
+    }
+    // Background mode: a foreground service keeps discovery running while the app is closed.
+    LaunchedEffect(prefs.background) {
+        val intent = Intent(context, NearbyService::class.java)
+        if (prefs.background) ContextCompat.startForegroundService(context, intent) else context.stopService(intent)
     }
     LifecycleEventEffect(Lifecycle.Event.ON_START) { NearbyManager.start() }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { NearbyManager.stop() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { if (!backgroundOn) NearbyManager.stop() }
+
+    // Ask for the notification permission once (Android 13+); the app works without it.
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= 33 && !SettingsStore.permissionAsked(context)) {
+            SettingsStore.setPermissionAsked(context)
+            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    // Notification tap -> open that chat.
+    LaunchedEffect(openChat) {
+        openChat?.let {
+            nav.navigate("chat/$it") { launchSingleTop = true }
+            IntentRouter.chat.value = null
+        }
+    }
+
     NavHost(navController = nav, startDestination = "main") {
         composable("main") {
             MainScreen(
@@ -73,6 +107,9 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
                 onEditProfile = { nav.navigate("editProfile") },
                 onDiagnostics = { nav.navigate("diagnostics") },
                 onCredits = { nav.navigate("credits") },
+                onNotifications = { nav.navigate("notifications") },
+                onPrivacy = { nav.navigate("privacy") },
+                onTranslation = { nav.navigate("translation") },
                 onOpenChat = { id -> nav.navigate("chat/$id") }
             )
         }
@@ -90,6 +127,9 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
             WirelessDiagnosticsScreen(profileName = profile.name, onBack = { nav.popBackStack() })
         }
         composable("credits") { CreditsScreen(onBack = { nav.popBackStack() }) }
+        composable("notifications") { NotificationSettingsScreen(onBack = { nav.popBackStack() }) }
+        composable("privacy") { PrivacyScreen(onBack = { nav.popBackStack() }) }
+        composable("translation") { TranslationSettingsScreen(onBack = { nav.popBackStack() }) }
         composable(
             "chat/{peerId}",
             arguments = listOf(navArgument("peerId") { type = NavType.StringType })
