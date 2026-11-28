@@ -69,6 +69,8 @@ fun MainScreen(
     onNotifications: () -> Unit,
     onPrivacy: () -> Unit,
     onTranslation: () -> Unit,
+    onOpenGroup: (String) -> Unit,
+    onCreateGroup: () -> Unit,
     onOpenChat: (String) -> Unit
 ) {
     var tab by rememberSaveable { mutableStateOf(Tab.Nearby) }
@@ -98,7 +100,7 @@ fun MainScreen(
             when (tab) {
                 Tab.Nearby -> NearbyTab(onOpenChat)
                 Tab.Messages -> MessagesTab(onOpenChat)
-                Tab.Groups -> InfoTab("Groups", "Groups arrive in Milestone 5.")
+                Tab.Groups -> GroupsTab(onOpenGroup, onCreateGroup)
                 Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits, onNotifications, onPrivacy, onTranslation)
             }
         }

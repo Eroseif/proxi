@@ -95,7 +95,8 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
     // Notification tap -> open that chat.
     LaunchedEffect(openChat) {
         openChat?.let {
-            nav.navigate("chat/$it") { launchSingleTop = true }
+            if (it.startsWith("g:")) nav.navigate("group/${it.removePrefix("g:")}") { launchSingleTop = true }
+            else nav.navigate("chat/$it") { launchSingleTop = true }
             IntentRouter.chat.value = null
         }
     }
@@ -110,6 +111,8 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
                 onNotifications = { nav.navigate("notifications") },
                 onPrivacy = { nav.navigate("privacy") },
                 onTranslation = { nav.navigate("translation") },
+                onOpenGroup = { id -> nav.navigate("group/$id") },
+                onCreateGroup = { nav.navigate("createGroup") },
                 onOpenChat = { id -> nav.navigate("chat/$id") }
             )
         }
@@ -130,6 +133,29 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
         composable("notifications") { NotificationSettingsScreen(onBack = { nav.popBackStack() }) }
         composable("privacy") { PrivacyScreen(onBack = { nav.popBackStack() }) }
         composable("translation") { TranslationSettingsScreen(onBack = { nav.popBackStack() }) }
+        composable("createGroup") {
+            CreateGroupScreen(
+                onBack = { nav.popBackStack() },
+                onCreated = { id -> nav.navigate("group/$id") { popUpTo("createGroup") { inclusive = true } } }
+            )
+        }
+        composable(
+            "group/{groupId}",
+            arguments = listOf(navArgument("groupId") { type = NavType.StringType })
+        ) { entry ->
+            val gid = entry.arguments?.getString("groupId") ?: ""
+            GroupScreen(groupId = gid, onBack = { nav.popBackStack() }, onInfo = { nav.navigate("groupInfo/$gid") })
+        }
+        composable(
+            "groupInfo/{groupId}",
+            arguments = listOf(navArgument("groupId") { type = NavType.StringType })
+        ) { entry ->
+            GroupInfoScreen(
+                groupId = entry.arguments?.getString("groupId") ?: "",
+                onBack = { nav.popBackStack() },
+                onLeftOrDeleted = { nav.popBackStack("main", false) }
+            )
+        }
         composable(
             "chat/{peerId}",
             arguments = listOf(navArgument("peerId") { type = NavType.StringType })

@@ -14,6 +14,8 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import app.proxi.crypto.Crypto
 import app.proxi.data.ChatDao
 import app.proxi.data.ContactEntity
+import app.proxi.data.GroupDao
+import app.proxi.data.GroupOutboxEntity
 import app.proxi.data.MessageEntity
 import app.proxi.data.NotifPrefs
 import app.proxi.data.ProxiDatabase
@@ -54,6 +56,7 @@ object NearbyManager {
     private var appContext: Context? = null
     private var engine: BleEngine? = null
     private var dao: ChatDao? = null
+    private var groupDao: GroupDao? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val profiles = HashMap<String, Prof>()      // discovery token -> verified profile
     private val lastTry = HashMap<String, Long>()       // token -> last profile fetch attempt
@@ -72,6 +75,10 @@ object NearbyManager {
     private val fmt = DateTimeFormatter.ofPattern("HH:mm:ss")
 
     val myId: String get() = ident?.id ?: ""
+    val identity: Crypto.Identity? get() = ident
+    val displayName: String get() = myName
+    val context: Context? get() = appContext
+    fun isBlocked(peerId: String) = peerId in blockedIds
 
     val log = MutableStateFlow<List<String>>(emptyList())
     val running = MutableStateFlow(false)
@@ -89,6 +96,7 @@ object NearbyManager {
         val c = context.applicationContext
         appContext = c
         dao = ProxiDatabase.get(c).chatDao()
+        groupDao = ProxiDatabase.get(c).groupDao()
         engine = BleEngine(c, { addLog(it) }, { onPeers(it) }, { handleFrame(it) })
         scope.launch {
             SettingsStore.flow(c).collect {
@@ -218,6 +226,8 @@ object NearbyManager {
             val d = dao
             val now = SystemClock.elapsedRealtime()
             val pending = if (d == null) emptyList() else withContext(Dispatchers.IO) { d.pendingOutgoing() }
+            val gd = groupDao
+            val boxes = if (gd == null) emptyList() else withContext(Dispatchers.IO) { gd.outbox() }
             val job = pending.firstNotNullOfOrNull { m ->
                 val peer = peerFor(m.peerId)
                 if (peer != null && m.peerId !in blockedIds && now - (lastSend[m.id] ?: 0L) > 8_000) m to peer else null
@@ -228,6 +238,14 @@ object NearbyManager {
                     job.first.kind == 0 -> sendOne(job.first, job.second)
                     else -> sendAttachment(job.first, job.second)
                 }
+                return@launch
+            }
+            val box = boxes.firstNotNullOfOrNull { o ->
+                val peer = peerFor(o.recipientId)
+                if (peer != null && o.recipientId !in blockedIds && now - (lastSend["o${o.id}"] ?: 0L) > 8_000) o to peer else null
+            }
+            if (box != null) {
+                sendGroupText(box.first, box.second)
                 return@launch
             }
             val target = blePeers.value.firstOrNull { it.token !in profiles && now - (lastTry[it.token] ?: 0L) > 5_000 }
@@ -307,7 +325,10 @@ object NearbyManager {
         val finish: (Boolean) -> Unit = { ok ->
             scope.launch {
                 if (ok) {
-                    withContext(Dispatchers.IO) { dao?.completeOutgoing(m.id) }
+                    withContext(Dispatchers.IO) {
+                        dao?.completeOutgoing(m.id)
+                        if (m.kind == 3) dao?.deleteMessage(m.id) // hidden group control message
+                    }
                     runCatching { blob.delete() }
                 }
                 addLog(if (ok) "Attachment delivered" else "Attachment interrupted, will resume")
@@ -380,10 +401,35 @@ object NearbyManager {
         }
     }
 
+    private fun sendGroupText(o: GroupOutboxEntity, peer: BlePeer) {
+        lastSend["o${o.id}"] = SystemClock.elapsedRealtime()
+        val me = ident
+        val prof = profiles[peer.token]
+        if (me == null || prof == null) {
+            busy = false
+            return
+        }
+        val frame = Crypto.seal(me, o.plaintext.toByteArray(Charsets.UTF_8), prof.pub)
+        engine?.sendFrame(peer, frame) { ok ->
+            scope.launch {
+                if (ok) {
+                    withContext(Dispatchers.IO) {
+                        groupDao?.deleteOutbox(o.id)
+                        dao?.bumpDelivered(o.messageId)
+                        dao?.markAllDelivered(o.messageId)
+                    }
+                }
+                addLog(if (ok) "Group message delivered to ${peer.token}" else "Group message not delivered yet, will retry")
+                busy = false
+                pump()
+            }
+        }
+    }
+
     private fun attachmentNote(kind: Int) = if (kind == 1) "Sent you a picture" else "Sent you a voice message"
 
     /** Posts a local notification unless the user is already looking at that chat. */
-    private fun notifyIncoming(peerId: String, name: String, body: String) {
+    fun notifyIncoming(peerId: String, name: String, body: String) {
         val c = appContext ?: return
         val onScreen = ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
         if (onScreen && activeChat == peerId) return
@@ -417,6 +463,7 @@ object NearbyManager {
                     plain.startsWith("M\n") -> handleText(plain, opened)
                     plain.startsWith("A\n") -> handleHeader(plain, opened)
                     plain.startsWith("D\n") -> handleDelete(plain, opened)
+                    plain.startsWith("G\n") -> GroupManager.receiveGroupTextBlocking(plain, opened)
                     else -> false
                 }
             }
@@ -483,7 +530,7 @@ object NearbyManager {
         val fileKey = p[9]
         if (fromId != opened.senderId) return false
         if (fromId in blockedIds) return false
-        if (id.length != 36 || kind !in 1..2 || size !in 1..MAX_ATTACHMENT || sha.length != 64 || fileKey.length != 44) return false
+        if (id.length != 36 || kind !in 1..3 || size !in 1..MAX_ATTACHMENT || sha.length != 64 || fileKey.length != 44) return false
         if (fromId == myId) return true
         val d = dao ?: return false
         return try {
@@ -557,6 +604,17 @@ object NearbyManager {
             d.setProgress(m.id, 0)
             addLog("Received file failed verification, asking sender to retry")
             return false
+        }
+        if (m.kind == 3) {
+            // A group control message: apply it, then forget the hidden carrier row.
+            part.delete()
+            d.deleteMessage(m.id)
+            try {
+                GroupManager.handleControl(m.peerId, String(plain, Charsets.UTF_8))
+            } catch (e: Exception) {
+                addLog("Could not apply a group update: ${e.message}")
+            }
+            return true
         }
         val media = File(c.filesDir, "media").apply { mkdirs() }
         val dest = File(media, "${m.id}.${if (m.kind == 1) "jpg" else "audio"}")

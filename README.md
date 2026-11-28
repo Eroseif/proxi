@@ -70,3 +70,12 @@ Each phone now opens a Bluetooth LE L2CAP data channel (Android 10+) and shares 
 - Long-press a text message -> Translate. The language is detected, the message is translated into your chosen language and shown in a bottom pop-up ("French -> English", the translation, and a Close Translation button). The original message is never changed, only that one message is translated, and nothing is ever translated automatically.
 - Settings -> Translation: enable/disable and choose your language (remembered).
 - Runs on the phone with Google ML Kit. Internet is needed only the first time a language is used (language pack download, about 30 MB); the app says so clearly when offline. Message text is never sent to a server. This is the only feature that uses the INTERNET permission.
+
+## Milestone 5 part 1 (groups: text)
+- Groups tab: create a group (name, description, preview on/off), invite people who are nearby, search groups.
+- An invitation shows name, description, administrator, members and (if allowed) the last messages. Viewing it never makes you a member; **Join Group**, **Leave / Decline** or **Block Group** decide.
+- Group chat is text only for now (pictures and voice in groups come in part 2): sender names, times, "Delivered to X of Y", copy / translate / delete for me.
+- Administration: edit name/description/preview, invite, remove members, transfer administrator, close the group. If the administrator leaves, the member who joined earliest becomes administrator.
+- Leave, block and "delete history from my device" are separate. Blocked groups are listed in Settings -> Privacy.
+- Encryption: every group message is sealed separately to each member's key, so removed members cannot read anything sent afterwards (there is no shared group key to rotate).
+- Limits: a message only reaches a member when the sender's phone is near theirs (no relaying through other members yet); invited people cannot fetch older history after joining; no group picture yet.

@@ -192,7 +192,10 @@ class MessagesViewModel(app: Application) : AndroidViewModel(app) {
         val needle = q.trim()
         if (needle.length < 2) flowOf(emptyList())
         else combine(dao.searchMessages(needle), dao.observeContacts()) { msgs, contacts ->
-            msgs.map { m -> MessageHit(m.peerId, contacts.firstOrNull { it.peerId == m.peerId }?.name ?: "Unknown", m) }
+            msgs.mapNotNull { m ->
+                val c = contacts.firstOrNull { it.peerId == m.peerId } ?: return@mapNotNull null
+                MessageHit(m.peerId, c.name, m)
+            }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 

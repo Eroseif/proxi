@@ -60,7 +60,51 @@ data class MessageEntity(
     @ColumnInfo(defaultValue = "0") val durationMs: Int = 0,
     val sha256: String? = null,
     /** Base64 key that decrypts the received/sent file blob. */
-    val fileKey: String? = null
+    val fileKey: String? = null,
+    /** Group messages: the member who wrote it (null for our own). For group messages peerId is the group ID. */
+    val senderId: String? = null,
+    val senderName: String? = null,
+    /** Our own group messages: how many members must receive it and how many have confirmed. */
+    @ColumnInfo(defaultValue = "0") val rcptTotal: Int = 0,
+    @ColumnInfo(defaultValue = "0") val rcptDelivered: Int = 0
+)
+
+/** status: 0 = invited (not joined), 1 = member, 2 = left / declined / removed, 3 = blocked, 4 = closed by the administrator */
+@Entity(tableName = "chat_groups")
+data class GroupEntity(
+    @PrimaryKey val groupId: String,
+    val name: String,
+    val description: String,
+    val adminId: String,
+    val previewAllowed: Boolean,
+    val status: Int,
+    /** Membership version, increased by the administrator with every change. */
+    val version: Int,
+    val createdAt: Long,
+    val lastActivity: Long,
+    /** JSON preview of recent messages that came with an invitation (only if the group allows previews). */
+    val previewJson: String? = null
+)
+
+/** joined = false means invited but not yet accepted (only the administrator keeps these). */
+@Entity(tableName = "group_members", primaryKeys = ["groupId", "peerId"])
+data class GroupMemberEntity(
+    val groupId: String,
+    val peerId: String,
+    val name: String,
+    val pubKey: String,
+    val joined: Boolean,
+    val joinOrder: Int
+)
+
+/** One small group message waiting to be delivered to one member. */
+@Entity(tableName = "group_outbox")
+data class GroupOutboxEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val messageId: String,
+    val groupId: String,
+    val recipientId: String,
+    val plaintext: String
 )
 
 data class UnreadRow(val peerId: String, val count: Int)
@@ -92,7 +136,7 @@ interface ChatDao {
     @Query("SELECT * FROM contacts")
     fun observeContacts(): Flow<List<ContactEntity>>
 
-    @Query("SELECT * FROM messages WHERE peerId = :peerId ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE peerId = :peerId AND kind != 3 ORDER BY timestamp ASC")
     fun observeChat(peerId: String): Flow<List<MessageEntity>>
 
     /** status 0 = waiting to be delivered, 5 = waiting to be deleted on the other phone. */
@@ -107,12 +151,13 @@ interface ChatDao {
 
     @Query(
         "SELECT m.* FROM messages m INNER JOIN " +
-            "(SELECT peerId, MAX(timestamp) AS ts FROM messages GROUP BY peerId) x " +
-            "ON m.peerId = x.peerId AND m.timestamp = x.ts GROUP BY m.peerId ORDER BY m.timestamp DESC"
+            "(SELECT peerId, MAX(timestamp) AS ts FROM messages WHERE kind != 3 " +
+            "AND peerId NOT IN (SELECT groupId FROM chat_groups) GROUP BY peerId) x " +
+            "ON m.peerId = x.peerId AND m.timestamp = x.ts WHERE m.kind != 3 GROUP BY m.peerId ORDER BY m.timestamp DESC"
     )
     fun observeLastMessages(): Flow<List<MessageEntity>>
 
-    @Query("SELECT peerId, COUNT(*) AS count FROM messages WHERE fromMe = 0 AND read = 0 GROUP BY peerId")
+    @Query("SELECT peerId, COUNT(*) AS count FROM messages WHERE fromMe = 0 AND read = 0 AND kind != 3 GROUP BY peerId")
     fun observeUnread(): Flow<List<UnreadRow>>
 
     @Query("SELECT * FROM messages WHERE id = :id")
@@ -139,8 +184,20 @@ interface ChatDao {
     @Query("SELECT * FROM messages WHERE kind = 0 AND text LIKE '%' || :q || '%' ORDER BY timestamp DESC LIMIT 50")
     fun searchMessages(q: String): Flow<List<MessageEntity>>
 
-    @Query("DELETE FROM messages")
+    @Query("DELETE FROM messages WHERE kind != 3")
     suspend fun deleteAllMessages()
+
+    @Query("UPDATE messages SET rcptDelivered = rcptDelivered + 1 WHERE id = :id")
+    suspend fun bumpDelivered(id: String)
+
+    @Query("UPDATE messages SET rcptTotal = rcptTotal - 1 WHERE id = :id AND rcptTotal > 0")
+    suspend fun dropRecipient(id: String)
+
+    @Query("UPDATE messages SET status = 2 WHERE id = :id AND rcptDelivered >= rcptTotal")
+    suspend fun markAllDelivered(id: String)
+
+    @Query("SELECT * FROM messages WHERE peerId = :groupId AND kind = 0 ORDER BY timestamp DESC LIMIT :n")
+    suspend fun lastTexts(groupId: String, n: Int): List<MessageEntity>
 
     @Query("SELECT id FROM messages WHERE peerId = :peerId")
     suspend fun idsForPeer(peerId: String): List<String>
@@ -148,18 +205,79 @@ interface ChatDao {
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun deleteMessage(id: String)
 
-    @Query("DELETE FROM messages WHERE peerId = :peerId")
+    @Query("DELETE FROM messages WHERE peerId = :peerId AND kind != 3")
     suspend fun deleteConversation(peerId: String)
 }
 
+@Dao
+interface GroupDao {
+    @Upsert
+    suspend fun upsertGroup(g: GroupEntity)
+
+    @Query("SELECT * FROM chat_groups WHERE groupId = :id")
+    suspend fun group(id: String): GroupEntity?
+
+    @Query("SELECT * FROM chat_groups WHERE groupId = :id")
+    fun observeGroup(id: String): Flow<GroupEntity?>
+
+    @Query("SELECT * FROM chat_groups WHERE status != 3 ORDER BY lastActivity DESC")
+    fun observeVisible(): Flow<List<GroupEntity>>
+
+    @Query("SELECT * FROM chat_groups WHERE status = 3")
+    fun observeBlocked(): Flow<List<GroupEntity>>
+
+    @Query("SELECT * FROM chat_groups")
+    fun observeAll(): Flow<List<GroupEntity>>
+
+    @Query("UPDATE chat_groups SET lastActivity = :t WHERE groupId = :id")
+    suspend fun touch(id: String, t: Long)
+
+    @Query("UPDATE chat_groups SET status = :status WHERE groupId = :id")
+    suspend fun setStatus(id: String, status: Int)
+
+    @Query("DELETE FROM chat_groups WHERE groupId = :id")
+    suspend fun deleteGroup(id: String)
+
+    @Upsert
+    suspend fun upsertMember(m: GroupMemberEntity)
+
+    @Query("SELECT * FROM group_members WHERE groupId = :id ORDER BY joinOrder ASC")
+    suspend fun members(id: String): List<GroupMemberEntity>
+
+    @Query("SELECT * FROM group_members WHERE groupId = :id ORDER BY joinOrder ASC")
+    fun observeMembers(id: String): Flow<List<GroupMemberEntity>>
+
+    @Query("DELETE FROM group_members WHERE groupId = :id AND peerId = :peerId")
+    suspend fun removeMember(id: String, peerId: String)
+
+    @Query("DELETE FROM group_members WHERE groupId = :id")
+    suspend fun clearMembers(id: String)
+
+    @Insert
+    suspend fun addOutbox(o: GroupOutboxEntity)
+
+    @Query("SELECT * FROM group_outbox ORDER BY id ASC")
+    suspend fun outbox(): List<GroupOutboxEntity>
+
+    @Query("SELECT * FROM group_outbox WHERE groupId = :groupId AND recipientId = :recipientId")
+    suspend fun outboxFor(groupId: String, recipientId: String): List<GroupOutboxEntity>
+
+    @Query("DELETE FROM group_outbox WHERE id = :id")
+    suspend fun deleteOutbox(id: Long)
+}
+
 @Database(
-    entities = [ProfileEntity::class, ContactEntity::class, MessageEntity::class],
-    version = 5,
+    entities = [
+        ProfileEntity::class, ContactEntity::class, MessageEntity::class,
+        GroupEntity::class, GroupMemberEntity::class, GroupOutboxEntity::class
+    ],
+    version = 6,
     exportSchema = false
 )
 abstract class ProxiDatabase : RoomDatabase() {
     abstract fun profileDao(): ProfileDao
     abstract fun chatDao(): ChatDao
+    abstract fun groupDao(): GroupDao
 
     companion object {
         @Volatile
@@ -168,7 +286,7 @@ abstract class ProxiDatabase : RoomDatabase() {
         fun get(context: Context): ProxiDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext, ProxiDatabase::class.java, "proxi.db"
-            ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).fallbackToDestructiveMigration().build().also { instance = it }
+            ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).fallbackToDestructiveMigration().build().also { instance = it }
         }
     }
 }
@@ -195,5 +313,27 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE contacts ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE contacts ADD COLUMN favourite INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE messages ADD COLUMN senderId TEXT")
+        db.execSQL("ALTER TABLE messages ADD COLUMN senderName TEXT")
+        db.execSQL("ALTER TABLE messages ADD COLUMN rcptTotal INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE messages ADD COLUMN rcptDelivered INTEGER NOT NULL DEFAULT 0")
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS chat_groups (groupId TEXT NOT NULL, name TEXT NOT NULL, description TEXT NOT NULL, " +
+                "adminId TEXT NOT NULL, previewAllowed INTEGER NOT NULL, status INTEGER NOT NULL, version INTEGER NOT NULL, " +
+                "createdAt INTEGER NOT NULL, lastActivity INTEGER NOT NULL, previewJson TEXT, PRIMARY KEY(groupId))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS group_members (groupId TEXT NOT NULL, peerId TEXT NOT NULL, name TEXT NOT NULL, " +
+                "pubKey TEXT NOT NULL, joined INTEGER NOT NULL, joinOrder INTEGER NOT NULL, PRIMARY KEY(groupId, peerId))"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS group_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, messageId TEXT NOT NULL, " +
+                "groupId TEXT NOT NULL, recipientId TEXT NOT NULL, plaintext TEXT NOT NULL)"
+        )
     }
 }

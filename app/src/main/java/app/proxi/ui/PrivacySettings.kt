@@ -36,6 +36,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.proxi.data.ContactEntity
+import app.proxi.data.GroupEntity
+import app.proxi.wireless.GroupManager
 import app.proxi.data.NotifPrefs
 import app.proxi.data.ProxiDatabase
 import app.proxi.data.SettingsStore
@@ -54,6 +56,13 @@ class PrivacyViewModel(app: Application) : AndroidViewModel(app) {
     val blocked: StateFlow<List<ContactEntity>> = dao.observeContacts()
         .map { list -> list.filter { it.blocked } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val blockedGroups: StateFlow<List<GroupEntity>> = ProxiDatabase.get(app).groupDao().observeBlocked()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    fun unblockGroup(groupId: String) {
+        viewModelScope.launch(Dispatchers.IO) { GroupManager.unblockGroup(groupId) }
+    }
 
     fun unblock(peerId: String) {
         viewModelScope.launch(Dispatchers.IO) { dao.setBlocked(peerId, false) }
@@ -78,6 +87,7 @@ fun PrivacyScreen(onBack: () -> Unit, vm: PrivacyViewModel = viewModel()) {
     val scope = rememberCoroutineScope()
     val prefs by SettingsStore.flow(context).collectAsStateWithLifecycle(NotifPrefs())
     val blocked by vm.blocked.collectAsStateWithLifecycle()
+    val blockedGroups by vm.blockedGroups.collectAsStateWithLifecycle()
     var confirmClear by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState())) {
@@ -104,6 +114,17 @@ fun PrivacyScreen(onBack: () -> Unit, vm: PrivacyViewModel = viewModel()) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(c.name, Modifier.weight(1f))
                     OutlinedButton(onClick = { vm.unblock(c.peerId) }) { Text("Unblock") }
+                }
+            }
+
+            Text("Blocked groups", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
+            if (blockedGroups.isEmpty()) {
+                Text("You have not blocked any groups.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            blockedGroups.forEach { g ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(g.name, Modifier.weight(1f))
+                    OutlinedButton(onClick = { vm.unblockGroup(g.groupId) }) { Text("Unblock") }
                 }
             }
 
