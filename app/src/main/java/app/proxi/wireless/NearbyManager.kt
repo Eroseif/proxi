@@ -102,7 +102,7 @@ object NearbyManager {
             SettingsStore.flow(c).collect {
                 prefs = it
                 if (engine?.visible == it.invisible) {
-                    engine?.setVisible(!it.invisible)
+                    engine?.applyVisibility(!it.invisible)
                     if (running.value) {
                         blePeers.value = emptyList()
                         users.value = emptyList()

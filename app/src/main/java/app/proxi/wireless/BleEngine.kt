@@ -140,7 +140,7 @@ class BleEngine(
         log("BLE: stopped")
     }
 
-    fun setVisible(value: Boolean) {
+    fun applyVisibility(value: Boolean) {
         if (visible == value) return
         visible = value
         if (isRunning) {
