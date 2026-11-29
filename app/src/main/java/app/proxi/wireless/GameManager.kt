@@ -76,8 +76,7 @@ object GameManager {
     /** Returns why a game cannot start right now, or null if it can. */
     fun canPlayWith(peerId: String): String? = when {
         session.value != null -> "You are already in a game."
-        NearbyManager.peerForId(peerId) == null -> "That person must be nearby right now."
-        NearbyManager.psmFor(peerId) <= 0 -> "That phone does not offer the fast Bluetooth channel games need."
+        NearbyManager.fastLinkProblem(peerId) != null -> NearbyManager.fastLinkProblem(peerId)
         else -> null
     }
 
@@ -169,17 +168,15 @@ object GameManager {
 
     private fun startHost(s: GameSession) {
         val me = NearbyManager.identity ?: return
-        val peer = NearbyManager.peerForId(s.peerId)
-        val psm = NearbyManager.psmFor(s.peerId)
         val pub = NearbyManager.pubFor(s.peerId)
-        if (peer == null || psm <= 0 || pub == null) {
+        if (pub == null || NearbyManager.fastLinkProblem(s.peerId) != null) {
             end(s.id, "Cannot reach ${s.peerName} right now")
             return
         }
         val key = Crypto.randomBytes(32)
         val header = Crypto.seal(me, "T\n${s.id}\n${s.gameId}\n${Base64.encodeToString(key, Base64.NO_WRAP)}".toByteArray(Charsets.UTF_8), pub)
         status.value = "Connecting..."
-        NearbyManager.connectGame(peer, psm, header, { msg -> end(s.id, "Could not connect: $msg") }) { input, output, close ->
+        NearbyManager.connectGame(s.peerId, header, { msg -> end(s.id, "Could not connect: $msg") }) { input, output, close ->
             runSession(s, key, input, output, close, true)
         }
     }

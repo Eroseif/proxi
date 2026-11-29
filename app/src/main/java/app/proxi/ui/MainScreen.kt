@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
@@ -19,6 +20,7 @@ import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Translate
@@ -26,6 +28,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
@@ -118,11 +122,27 @@ private fun NearbyTab(onOpenChat: (String) -> Unit) {
     val users by NearbyManager.users.collectAsStateWithLifecycle()
     val btOn by NearbyManager.bluetoothOn.collectAsStateWithLifecycle()
     val scanning by NearbyManager.running.collectAsStateWithLifecycle()
+    val lanOn by NearbyManager.lanRunning.collectAsStateWithLifecycle()
+    val refreshing by NearbyManager.refreshing.collectAsStateWithLifecycle()
+    val wifi by NearbyManager.wifiOn.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
     val shown = users.filter { it.name.contains(query.trim(), ignoreCase = true) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Nearby", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 20.dp))
+        Row(
+            Modifier.fillMaxWidth().padding(top = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Nearby", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            // Spinner while a refresh is running, or while the first look around has found nobody yet.
+            if (refreshing || (users.isEmpty() && (scanning || lanOn))) {
+                CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+            }
+            IconButton(onClick = { NearbyManager.refresh() }, enabled = !refreshing) {
+                Icon(Icons.Filled.Refresh, "Refresh nearby users")
+            }
+        }
         profileFor?.let { u -> ProfileDialog(contacts.firstOrNull { it.peerId == u.peerId }, u.name) { profileFor = null } }
         if (appPrefs.invisible) {
             Text(
@@ -133,9 +153,9 @@ private fun NearbyTab(onOpenChat: (String) -> Unit) {
         }
         Text(
             when {
-                !btOn -> "Bluetooth is off. Turn it on to find people nearby."
-                !scanning -> "Starting discovery..."
-                users.isEmpty() -> "Scanning. No PROXI users found yet. PROXI must be open on the other phone, with Bluetooth on (and Location on for Android 10 to 12)."
+                !btOn && !wifi -> "Bluetooth and Wi-Fi are both off. Turn on either one to find people."
+                !scanning && !lanOn -> "Starting discovery..."
+                users.isEmpty() -> "Looking over ${listOfNotNull(if (btOn) "Bluetooth" else null, if (wifi) "Wi-Fi" else null).joinToString(" and ")}. No PROXI users found yet. PROXI must be running on the other phone. Wi-Fi finds people on the same network (a router, or a hotspot from one phone)."
                 else -> "${users.size} nearby"
             },
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -164,11 +184,7 @@ private fun NearbyTab(onOpenChat: (String) -> Unit) {
                             Text(u.status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
                         }
                         Text(
-                            when {
-                                u.rssi > -60 -> "Very close"
-                                u.rssi > -75 -> "Near"
-                                else -> "Far"
-                            },
+                            u.signal.ifEmpty { "Nearby" },
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             style = MaterialTheme.typography.bodySmall
                         )

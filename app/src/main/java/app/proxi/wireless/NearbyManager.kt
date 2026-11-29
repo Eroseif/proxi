@@ -8,6 +8,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.SystemClock
 import android.util.Base64
 import androidx.core.content.ContextCompat
@@ -31,6 +35,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import java.net.InetAddress
+import java.util.concurrent.ConcurrentHashMap
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
@@ -43,7 +49,7 @@ import java.security.MessageDigest
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
-data class NearbyUser(val token: String, val peerId: String?, val name: String, val age: Int?, val rssi: Int, val status: String, val favourite: Boolean = false)
+data class NearbyUser(val token: String, val peerId: String?, val name: String, val age: Int?, val rssi: Int, val status: String, val favourite: Boolean = false, val signal: String = "")
 
 /**
  * App-wide owner of nearby discovery and message delivery.
@@ -54,12 +60,22 @@ data class NearbyUser(val token: String, val peerId: String?, val name: String, 
 object NearbyManager {
     private class Prof(val peerId: String, val name: String, val age: Int?, val pub: ByteArray, val psm: Int)
 
+    /** A phone we can reach over the Wi-Fi network. */
+    private class LanPeer(val prof: Prof, val host: InetAddress, val port: Int, var fails: Int = 0)
+
+    /** Someone we can talk to right now: over Bluetooth, over Wi-Fi, or both. Wi-Fi is preferred (much faster). */
+    private class Target(val peerId: String, val ble: BlePeer?, val lan: LanPeer?) {
+        val label: String get() = lan?.prof?.name ?: ble?.token ?: peerId
+    }
+
     private const val MAX_FRAME_TEXT = 1000
     private const val MAX_ATTACHMENT = 1_500_000
     private var appContext: Context? = null
     private var engine: BleEngine? = null
     private var dao: ChatDao? = null
     private var groupDao: GroupDao? = null
+    private var lan: LanEngine? = null
+    private val lanPeers = ConcurrentHashMap<String, LanPeer>() // peerId -> peer on our Wi-Fi network
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val profiles = HashMap<String, Prof>()      // discovery token -> verified profile
     private val lastTry = HashMap<String, Long>()       // token -> last profile fetch attempt
@@ -87,6 +103,10 @@ object NearbyManager {
 
     val log = MutableStateFlow<List<String>>(emptyList())
     val running = MutableStateFlow(false)
+    val lanRunning = MutableStateFlow(false)
+    /** True for a few seconds after the user pressed refresh on the Nearby tab. */
+    val refreshing = MutableStateFlow(false)
+    val wifiOn = MutableStateFlow(false)
     val bluetoothOn = MutableStateFlow(false)
     val blePeers = MutableStateFlow<List<BlePeer>>(emptyList())
     val users = MutableStateFlow<List<NearbyUser>>(emptyList())
@@ -108,6 +128,7 @@ object NearbyManager {
                 prefs = it
                 if (engine?.visible == it.invisible) {
                     engine?.applyVisibility(!it.invisible)
+                    lan?.applyVisibility(!it.invisible)
                     if (running.value) {
                         blePeers.value = emptyList()
                         users.value = emptyList()
@@ -122,6 +143,9 @@ object NearbyManager {
                 rebuildUsers()
             }
         }
+        lan = LanEngine(c, { addLog(it) }) { syncLan() }
+        lan?.streamHandler = { input, output -> handleStream(input, output) }
+        registerWifiWatcher(c)
         engine?.progressProvider = { "$incomingId:$incomingReceived" }
         engine?.streamHandler = { input, output -> handleStream(input, output) }
         bluetoothOn.value = c.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == true
@@ -137,7 +161,7 @@ object NearbyManager {
                         bluetoothOn.value = false
                         addLog("Bluetooth switched off")
                         engine?.stop()
-                        clear()
+                        clearBle()
                     }
                 }
             }
@@ -162,6 +186,7 @@ object NearbyManager {
             val hash = if (avatar == null) "" else withContext(Dispatchers.IO) { sha256Hex(avatar.readBytes()) }
             engine?.profilePayload = i.id + "\n" + name + "\n" + (if (showAge && age != null) age.toString() else "") +
                 "\n" + Base64.encodeToString(i.pub, Base64.NO_WRAP) + "\n" + hash + "\n"
+            lan?.publish(i.id, name, if (showAge) age else null, Base64.encodeToString(i.pub, Base64.NO_WRAP), hash)
             pump()
         }
     }
@@ -187,7 +212,37 @@ object NearbyManager {
         val c = appContext ?: return false
         if (!DiagnosticsPermissions.allGranted(c)) return false
         ensureProfile(c)
-        return startEngine()
+        val wifiOk = startLan()
+        val bleOk = startEngine()
+        return bleOk || wifiOk
+    }
+
+    /** Look again for people nearby, over Bluetooth and over Wi-Fi. */
+    fun refresh() {
+        val c = appContext ?: return
+        if (refreshing.value) return
+        if (!DiagnosticsPermissions.allGranted(c)) return
+        refreshing.value = true
+        wanted = true
+        addLog("Refreshing nearby users")
+        if (engine?.isRunning == true) engine?.rescan() else startEngine()
+        if (lan?.isRunning == true) {
+            lanPeers.clear()
+            rebuildUsers()
+            lan?.refresh()
+        } else {
+            startLan()
+        }
+        scope.launch {
+            kotlinx.coroutines.delay(7_000) // also keeps within Android's limit on how often a scan may restart
+            refreshing.value = false
+        }
+    }
+
+    private fun startLan(): Boolean {
+        val ok = lan?.start() == true
+        lanRunning.value = ok
+        return ok
     }
 
     private fun startEngine(): Boolean {
@@ -199,14 +254,79 @@ object NearbyManager {
     fun stop() {
         wanted = false
         engine?.stop()
-        clear()
+        lan?.stop()
+        lanRunning.value = false
+        lanPeers.clear()
+        clearBle()
     }
 
-    private fun clear() {
+    private fun clearBle() {
         running.value = false
         busy = false
         blePeers.value = emptyList()
-        users.value = emptyList()
+        rebuildUsers()
+    }
+
+    /** Tracks whether we are on a Wi-Fi network, and restarts Wi-Fi discovery when one appears. */
+    private fun registerWifiWatcher(c: Context) {
+        val cm = c.getSystemService(ConnectivityManager::class.java) ?: return
+        wifiOn.value = cm.getNetworkCapabilities(cm.activeNetwork)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        runCatching {
+            cm.registerNetworkCallback(
+                NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build(),
+                object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        wifiOn.value = true
+                        addLog("Wi-Fi network connected")
+                        lan?.refresh()
+                    }
+
+                    override fun onLost(network: Network) {
+                        wifiOn.value = false
+                        addLog("Wi-Fi network lost")
+                        lanPeers.clear()
+                        rebuildUsers()
+                    }
+                }
+            )
+        }
+    }
+
+    /** Called (from any thread) when phones on the Wi-Fi network appear or disappear. */
+    private fun syncLan() {
+        val list = lan?.found?.values?.toList() ?: emptyList()
+        scope.launch {
+            val seen = HashSet<String>()
+            for (f in list) {
+                seen.add(f.peerId)
+                val old = lanPeers[f.peerId]
+                if (old == null || old.host != f.host || old.port != f.port) {
+                    val prof = Prof(f.peerId, f.name, f.age, f.pub, 0)
+                    lanPeers[f.peerId] = LanPeer(prof, f.host, f.port)
+                    addLog("Wi-Fi: ${f.name} is on this network")
+                    launch(Dispatchers.IO) { saveContact(prof, f.pubB64, f.avatarHash) }
+                }
+            }
+            lanPeers.keys.retainAll(seen)
+            rebuildUsers()
+            pump()
+        }
+    }
+
+    /** Remembers someone found over Wi-Fi (keeps their favourite/blocked flags) and asks for their picture if needed. */
+    private suspend fun saveContact(prof: Prof, pubB64: String, hash: String) {
+        val old = dao?.contact(prof.peerId)
+        dao?.upsertContact(
+            ContactEntity(
+                prof.peerId, prof.name, prof.age, System.currentTimeMillis(), pubB64,
+                old?.blocked == true, old?.favourite == true, old?.picturePath, old?.avatarHash
+            )
+        )
+        if (hash.isNotEmpty() && old?.avatarHash != hash && lastAvatarRequest[prof.peerId] != hash) {
+            lastAvatarRequest[prof.peerId] = hash
+            groupDao?.addOutbox(GroupOutboxEntity(messageId = "", groupId = "", recipientId = prof.peerId, plaintext = "P\n$hash"))
+            pump()
+        }
     }
 
     fun sendTest(peer: BlePeer, text: String) {
@@ -219,12 +339,21 @@ object NearbyManager {
         pump()
     }
 
+    private fun signalLabel(rssi: Int) = when {
+        rssi > -60 -> "Very close"
+        rssi > -75 -> "Near"
+        else -> "Far"
+    }
+
     private fun rebuildUsers() {
-        users.value = blePeers.value.mapNotNull { p ->
+        val out = ArrayList<NearbyUser>()
+        val withProfile = HashSet<String>()
+        blePeers.value.forEach { p ->
             val prof = profiles[p.token]
-            if (prof != null && prof.peerId in blockedIds) {
-                null
-            } else {
+            if (prof != null && prof.peerId in blockedIds) return@forEach
+            if (prof != null) withProfile.add(prof.peerId)
+            val alsoWifi = prof != null && lanPeers.containsKey(prof.peerId)
+            out.add(
                 NearbyUser(
                     token = p.token,
                     peerId = prof?.peerId,
@@ -232,10 +361,22 @@ object NearbyManager {
                     age = prof?.age,
                     rssi = p.rssi,
                     status = if (prof != null) "Discoverable" else "Connecting",
-                    favourite = prof != null && prof.peerId in favouriteIds
+                    favourite = prof != null && prof.peerId in favouriteIds,
+                    signal = signalLabel(p.rssi) + if (alsoWifi) " \u00B7 Wi-Fi" else ""
                 )
-            }
-        }.sortedWith(compareByDescending<NearbyUser> { it.favourite }.thenByDescending { it.rssi })
+            )
+        }
+        lanPeers.values.forEach { l ->
+            val id = l.prof.peerId
+            if (id in withProfile || id in blockedIds) return@forEach
+            out.add(
+                NearbyUser(
+                    token = "lan-$id", peerId = id, name = l.prof.name, age = l.prof.age, rssi = -50,
+                    status = "Discoverable", favourite = id in favouriteIds, signal = "On your Wi-Fi"
+                )
+            )
+        }
+        users.value = out.sortedWith(compareByDescending<NearbyUser> { it.favourite }.thenByDescending { it.rssi })
     }
 
     private fun profFor(peerId: String): Prof? {
@@ -245,13 +386,64 @@ object NearbyManager {
 
     fun peerForId(peerId: String): BlePeer? = peerFor(peerId)
     fun psmFor(peerId: String): Int = profFor(peerId)?.psm ?: 0
-    fun pubFor(peerId: String): ByteArray? = profFor(peerId)?.pub
+    fun pubFor(peerId: String): ByteArray? = profFor(peerId)?.pub ?: lanPeers[peerId]?.prof?.pub
+
+    private fun targetFor(peerId: String): Target? {
+        val ble = peerFor(peerId)
+        val l = lanPeers[peerId]
+        return if (ble == null && l == null) null else Target(peerId, ble, l)
+    }
+
+    private fun profOf(t: Target): Prof? = t.lan?.prof ?: t.ble?.let { profiles[it.token] }
+
+    /** Why a live game cannot start with [peerId] right now, or null if a fast link (Wi-Fi or fast Bluetooth) is available. */
+    fun fastLinkProblem(peerId: String): String? = when {
+        lanPeers.containsKey(peerId) -> null
+        peerFor(peerId) == null -> "That person must be nearby (Bluetooth) or on the same Wi-Fi network right now."
+        psmFor(peerId) <= 0 ->
+            "These phones can only use the slow Bluetooth link. Put both phones on the same Wi-Fi network, or turn on the hotspot on one phone and join it with the other, then try again."
+        else -> null
+    }
+
+    /** Sends one encrypted frame over Wi-Fi if possible, otherwise Bluetooth. */
+    private fun deliverFrame(t: Target, frame: ByteArray, done: (Boolean) -> Unit) {
+        val l = t.lan
+        val b = t.ble
+        if (l != null) {
+            lan?.sendFrame(l.host, l.port, frame) { ok ->
+                if (ok) {
+                    l.fails = 0
+                    done(true)
+                } else {
+                    l.fails++
+                    if (l.fails >= 2) {
+                        lanPeers.remove(l.prof.peerId)
+                        rebuildUsers()
+                    }
+                    if (b != null) engine?.sendFrame(b, frame, done) else done(false)
+                }
+            }
+            return
+        }
+        if (b != null) engine?.sendFrame(b, frame, done) else done(false)
+    }
 
     fun connectGame(
-        peer: BlePeer, psm: Int, header: ByteArray, onFail: (String) -> Unit,
+        peerId: String, header: ByteArray, onFail: (String) -> Unit,
         onConnected: (java.io.DataInputStream, java.io.DataOutputStream, () -> Unit) -> Unit
     ) {
-        engine?.connectGameStream(peer, psm, header, onFail, onConnected)
+        val l = lanPeers[peerId]
+        if (l != null) {
+            lan?.connectGameStream(l.host, l.port, header, onFail, onConnected)
+            return
+        }
+        val ble = peerFor(peerId)
+        val psm = psmFor(peerId)
+        if (ble == null || psm <= 0) {
+            onFail("no fast connection")
+            return
+        }
+        engine?.connectGameStream(ble, psm, header, onFail, onConnected)
     }
 
     /** Queues a small encrypted message (read receipt, avatar request, game invitation) for [peerId]. */
@@ -270,7 +462,7 @@ object NearbyManager {
     /** Sends the next waiting message to a present peer, otherwise reads one unknown peer's profile. One link operation at a time. */
     fun pump() {
         scope.launch {
-            if (busy || !running.value || ident == null) return@launch
+            if (busy || !(running.value || lanRunning.value) || ident == null) return@launch
             busy = true
             val d = dao
             val now = SystemClock.elapsedRealtime()
@@ -278,7 +470,7 @@ object NearbyManager {
             val gd = groupDao
             val boxes = if (gd == null) emptyList() else withContext(Dispatchers.IO) { gd.outbox() }
             val job = pending.firstNotNullOfOrNull { m ->
-                val peer = peerFor(m.peerId)
+                val peer = targetFor(m.peerId)
                 if (peer != null && m.peerId !in blockedIds && now - (lastSend[m.id] ?: 0L) > 8_000) m to peer else null
             }
             if (job != null) {
@@ -290,7 +482,7 @@ object NearbyManager {
                 return@launch
             }
             val box = boxes.firstNotNullOfOrNull { o ->
-                val peer = peerFor(o.recipientId)
+                val peer = targetFor(o.recipientId)
                 if (peer != null && o.recipientId !in blockedIds && now - (lastSend["o${o.id}"] ?: 0L) > 8_000) o to peer else null
             }
             if (box != null) {
@@ -339,20 +531,20 @@ object NearbyManager {
         }
     }
 
-    private fun sendOne(m: MessageEntity, peer: BlePeer) {
+    private fun sendOne(m: MessageEntity, peer: Target) {
         lastSend[m.id] = SystemClock.elapsedRealtime()
         val me = ident
-        val prof = profiles[peer.token]
+        val prof = profOf(peer)
         if (me == null || prof == null) {
             busy = false
             return
         }
         val plain = "M\n${m.id}\n${me.id}\n$myName\n${m.timestamp}\n${m.text}"
         val frame = Crypto.seal(me, plain.toByteArray(Charsets.UTF_8), prof.pub)
-        engine?.sendFrame(peer, frame) { ok ->
+        deliverFrame(peer, frame) { ok ->
             scope.launch {
                 if (ok) withContext(Dispatchers.IO) { dao?.setStatus(m.id, 2) }
-                addLog(if (ok) "Message delivered to ${peer.token}" else "Message not delivered yet, will retry")
+                addLog(if (ok) "Message delivered to ${peer.label}" else "Message not delivered yet, will retry")
                 busy = false
                 pump()
             }
@@ -361,11 +553,11 @@ object NearbyManager {
 
     private fun outboxFile(c: Context, id: String) = File(File(c.filesDir, "outbox"), "$id.enc")
 
-    private fun sendAttachment(m: MessageEntity, peer: BlePeer) {
+    private fun sendAttachment(m: MessageEntity, peer: Target) {
         lastSend[m.id] = SystemClock.elapsedRealtime()
         val c = appContext
         val me = ident
-        val prof = profiles[peer.token]
+        val prof = profOf(peer)
         val blob = c?.let { outboxFile(it, m.id) }
         if (c == null || me == null || prof == null || m.fileKey == null || blob == null || !blob.exists()) {
             scope.launch {
@@ -392,36 +584,65 @@ object NearbyManager {
                 pump()
             }
         }
-        val psm = prof.psm
-        if (psm > 0 && (l2capFails[peer.token] ?: 0) < 2) {
-            addLog("Sending ${m.sizeBytes} bytes over the fast channel")
-            engine?.sendOverL2cap(peer, psm, header, m.sizeBytes, blob, onProgress) { ok ->
+        val lanPeer = peer.lan
+        val ble = peer.ble
+        fun viaBle(b: BlePeer) {
+            val psm = profiles[b.token]?.psm ?: 0
+            if (psm > 0 && (l2capFails[b.token] ?: 0) < 2) {
+                addLog("Sending ${m.sizeBytes} bytes over the fast Bluetooth channel")
+                engine?.sendOverL2cap(b, psm, header, m.sizeBytes, blob, onProgress) { ok ->
+                    if (ok) {
+                        l2capFails.remove(b.token)
+                        finish(true)
+                    } else {
+                        l2capFails[b.token] = (l2capFails[b.token] ?: 0) + 1
+                        addLog("Fast channel failed, trying the slower GATT path")
+                        engine?.sendAttachment(b, header, m.id, blob, onProgress, finish)
+                    }
+                }
+            } else {
+                addLog("Sending ${m.sizeBytes} bytes over Bluetooth GATT (slow path)")
+                engine?.sendAttachment(b, header, m.id, blob, onProgress, finish)
+            }
+        }
+        if (lanPeer != null) {
+            addLog("Sending ${m.sizeBytes} bytes over Wi-Fi")
+            lan?.sendOverStream(lanPeer.host, lanPeer.port, header, m.sizeBytes, blob, onProgress) { ok ->
                 if (ok) {
-                    l2capFails.remove(peer.token)
+                    lanPeer.fails = 0
                     finish(true)
                 } else {
-                    l2capFails[peer.token] = (l2capFails[peer.token] ?: 0) + 1
-                    addLog("Fast channel failed, trying the slower GATT path")
-                    engine?.sendAttachment(peer, header, m.id, blob, onProgress, finish)
+                    lanPeer.fails++
+                    if (lanPeer.fails >= 2) {
+                        lanPeers.remove(lanPeer.prof.peerId)
+                        rebuildUsers()
+                    }
+                    if (ble != null) {
+                        addLog("Wi-Fi failed, trying Bluetooth")
+                        viaBle(ble)
+                    } else {
+                        finish(false)
+                    }
                 }
             }
+        } else if (ble != null) {
+            viaBle(ble)
         } else {
-            addLog("Sending ${m.sizeBytes} bytes over GATT (slow path)")
-            engine?.sendAttachment(peer, header, m.id, blob, onProgress, finish)
+            finish(false)
         }
     }
 
     /** Asks the other phone to delete a message we sent; our own copy is removed only after they acknowledge. */
-    private fun sendDelete(m: MessageEntity, peer: BlePeer) {
+    private fun sendDelete(m: MessageEntity, peer: Target) {
         lastSend[m.id] = SystemClock.elapsedRealtime()
         val me = ident
-        val prof = profiles[peer.token]
+        val prof = profOf(peer)
         if (me == null || prof == null) {
             busy = false
             return
         }
         val frame = Crypto.seal(me, "D\n${m.id}\n${me.id}".toByteArray(Charsets.UTF_8), prof.pub)
-        engine?.sendFrame(peer, frame) { ok ->
+        deliverFrame(peer, frame) { ok ->
             scope.launch {
                 if (ok) {
                     withContext(Dispatchers.IO) {
@@ -457,16 +678,16 @@ object NearbyManager {
         }
     }
 
-    private fun sendGroupText(o: GroupOutboxEntity, peer: BlePeer) {
+    private fun sendGroupText(o: GroupOutboxEntity, peer: Target) {
         lastSend["o${o.id}"] = SystemClock.elapsedRealtime()
         val me = ident
-        val prof = profiles[peer.token]
+        val prof = profOf(peer)
         if (me == null || prof == null) {
             busy = false
             return
         }
         val frame = Crypto.seal(me, o.plaintext.toByteArray(Charsets.UTF_8), prof.pub)
-        engine?.sendFrame(peer, frame) { ok ->
+        deliverFrame(peer, frame) { ok ->
             scope.launch {
                 if (ok) {
                     withContext(Dispatchers.IO) {
@@ -475,7 +696,7 @@ object NearbyManager {
                         dao?.markAllDelivered(o.messageId)
                     }
                 }
-                addLog(if (ok) "Group message delivered to ${peer.token}" else "Group message not delivered yet, will retry")
+                addLog(if (ok) "Group message delivered to ${peer.label}" else "Group message not delivered yet, will retry")
                 busy = false
                 pump()
             }
@@ -759,6 +980,13 @@ object NearbyManager {
             val plain = opened?.let { String(it.plaintext, Charsets.UTF_8) }
             if (opened != null && plain != null && plain.startsWith("T\n")) {
                 GameManager.onIncomingStream(opened.senderId, plain, din, dout) // a live game connection
+                return
+            }
+            if (opened != null && plain != null && !plain.startsWith("A\n")) {
+                // A normal encrypted frame (message, receipt, invitation...) that arrived over Wi-Fi.
+                val ok = handleFrame(hdr)
+                dout.writeInt(if (ok) 1 else -1)
+                dout.flush()
                 return
             }
             if (opened == null || plain == null || !plain.startsWith("A\n") || !handleHeader(plain, opened)) {

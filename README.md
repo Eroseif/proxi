@@ -91,3 +91,13 @@ Each phone now opens a Bluetooth LE L2CAP data channel (Android 10+) and shares 
 - **Settings -> Appearance**: dark or light theme; colours of sent and received bubbles (14 colours each, text colour adapts automatically); chat wallpaper: 7 built-in wallpapers drawn in code (no image files, no extra size) or a photo from your gallery (resized, kept on this phone).
 - **Profile circles** sit beside received messages (private and group chats) and in every list; tap one to open that person's profile, with or without a picture.
 - **Games** (controller icon in a private chat, left of the star): Pong, Air Hockey, Space Battle, Tank Battle. The person you invite gets a Play / Decline prompt. Games run over the fast Bluetooth channel (both phones nearby), the inviting phone runs the game, and every packet is encrypted and authenticated with a per-game key. Chess and Bomberman are planned for the next build.
+
+## Version 0.4.0: Wi-Fi transport and keyboard fix
+- **Wi-Fi** now works next to Bluetooth. Phones on the same Wi-Fi network (a router, a café, or the hotspot of one phone) find each other with mDNS and talk over TCP, with the same end-to-end encrypted frames. People appear in Nearby even with Bluetooth off ("On your Wi-Fi"), messages, pictures, voice, read receipts and games all use Wi-Fi when available and fall back to Bluetooth.
+- Wi-Fi is much faster than Bluetooth and does not need the fast Bluetooth channel, so games now start on any two phones sharing a network.
+- No router? Turn on the hotspot on one phone (mobile data not needed) and join it with the other. Wi-Fi Direct / Wi-Fi Aware (no network at all) is the next step.
+- Invisible mode also stops Wi-Fi announcements. The INTERNET permission is used for these local connections (nothing goes to any server).
+- Fixed the message box jumping to the top of the screen when the keyboard opens (seen on a Pixel).
+
+## Refresh nearby users
+The Nearby tab has a refresh button (top right) and a loading circle. Refresh restarts the Bluetooth scan and the Wi-Fi search, clears the list and looks again. The circle also shows during the first search when nobody has been found yet.

@@ -556,7 +556,7 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
         }
     }
 
-    Column(Modifier.fillMaxSize().then(wallpaper).systemBarsPadding().imePadding()) {
+    Column(Modifier.fillMaxSize().then(wallpaper).keyboardSafe()) {
         Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             ContactAvatar(contact, name, 40.dp) { showProfile = true }

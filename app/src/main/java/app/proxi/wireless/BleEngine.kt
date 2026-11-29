@@ -140,6 +140,15 @@ class BleEngine(
         log("BLE: stopped")
     }
 
+    /** Starts a fresh scan: forget who we saw and look again. */
+    fun rescan() {
+        if (!isRunning) return
+        runCatching { scanner?.stopScan(scanCallback) }
+        peers.clear()
+        onPeers(emptyList())
+        startScan()
+    }
+
     fun applyVisibility(value: Boolean) {
         if (visible == value) return
         visible = value

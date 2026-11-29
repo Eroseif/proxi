@@ -419,7 +419,7 @@ private fun GroupChatView(g: GroupEntity, vm: GroupViewModel, onBack: () -> Unit
         vm.markRead()
     }
 
-    Column(Modifier.fillMaxSize().then(wallpaper).systemBarsPadding().imePadding()) {
+    Column(Modifier.fillMaxSize().then(wallpaper).keyboardSafe()) {
         Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             Avatar(null, g.name, 40.dp)
