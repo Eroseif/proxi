@@ -106,6 +106,16 @@ fun PrivacyScreen(onBack: () -> Unit, vm: PrivacyViewModel = viewModel()) {
                 style = MaterialTheme.typography.bodySmall
             )
 
+            Row(Modifier.fillMaxWidth().padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Send read receipts", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                Switch(checked = prefs.readReceipts, onCheckedChange = { scope.launch { SettingsStore.setReadReceipts(context, it) } })
+            }
+            Text(
+                "When on, people see two ticks once you have opened their message. Turn it off if you prefer they do not know.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+
             Text("Blocked users", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
             if (blocked.isEmpty()) {
                 Text("You have not blocked anyone.", color = MaterialTheme.colorScheme.onSurfaceVariant)

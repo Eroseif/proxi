@@ -38,7 +38,10 @@ data class ContactEntity(
     /** Their public key (Base64), learned from their profile or first message. */
     val publicKey: String? = null,
     @ColumnInfo(defaultValue = "0") val blocked: Boolean = false,
-    @ColumnInfo(defaultValue = "0") val favourite: Boolean = false
+    @ColumnInfo(defaultValue = "0") val favourite: Boolean = false,
+    /** Their profile picture, received only if they chose to share it. */
+    val picturePath: String? = null,
+    val avatarHash: String? = null
 )
 
 /** status: 0 = waiting to be delivered, 2 = delivered (acknowledged by the other phone). */
@@ -136,7 +139,7 @@ interface ChatDao {
     @Query("SELECT * FROM contacts")
     fun observeContacts(): Flow<List<ContactEntity>>
 
-    @Query("SELECT * FROM messages WHERE peerId = :peerId AND kind != 3 ORDER BY timestamp ASC")
+    @Query("SELECT * FROM messages WHERE peerId = :peerId AND kind < 3 ORDER BY timestamp ASC")
     fun observeChat(peerId: String): Flow<List<MessageEntity>>
 
     /** status 0 = waiting to be delivered, 5 = waiting to be deleted on the other phone. */
@@ -151,13 +154,13 @@ interface ChatDao {
 
     @Query(
         "SELECT m.* FROM messages m INNER JOIN " +
-            "(SELECT peerId, MAX(timestamp) AS ts FROM messages WHERE kind != 3 " +
+            "(SELECT peerId, MAX(timestamp) AS ts FROM messages WHERE kind < 3 " +
             "AND peerId NOT IN (SELECT groupId FROM chat_groups) GROUP BY peerId) x " +
-            "ON m.peerId = x.peerId AND m.timestamp = x.ts WHERE m.kind != 3 GROUP BY m.peerId ORDER BY m.timestamp DESC"
+            "ON m.peerId = x.peerId AND m.timestamp = x.ts WHERE m.kind < 3 GROUP BY m.peerId ORDER BY m.timestamp DESC"
     )
     fun observeLastMessages(): Flow<List<MessageEntity>>
 
-    @Query("SELECT peerId, COUNT(*) AS count FROM messages WHERE fromMe = 0 AND read = 0 AND kind != 3 GROUP BY peerId")
+    @Query("SELECT peerId, COUNT(*) AS count FROM messages WHERE fromMe = 0 AND read = 0 AND kind < 3 GROUP BY peerId")
     fun observeUnread(): Flow<List<UnreadRow>>
 
     @Query("SELECT * FROM messages WHERE id = :id")
@@ -184,7 +187,7 @@ interface ChatDao {
     @Query("SELECT * FROM messages WHERE kind = 0 AND text LIKE '%' || :q || '%' ORDER BY timestamp DESC LIMIT 50")
     fun searchMessages(q: String): Flow<List<MessageEntity>>
 
-    @Query("DELETE FROM messages WHERE kind != 3")
+    @Query("DELETE FROM messages WHERE kind < 3")
     suspend fun deleteAllMessages()
 
     @Query("UPDATE messages SET rcptDelivered = rcptDelivered + 1 WHERE id = :id")
@@ -199,13 +202,23 @@ interface ChatDao {
     @Query("SELECT * FROM messages WHERE peerId = :groupId AND kind = 0 ORDER BY timestamp DESC LIMIT :n")
     suspend fun lastTexts(groupId: String, n: Int): List<MessageEntity>
 
+    @Query("SELECT id FROM messages WHERE peerId = :peerId AND fromMe = 0 AND read = 0 AND kind < 3")
+    suspend fun unreadIds(peerId: String): List<String>
+
+    /** The other person has read these messages of ours (status 6 = read, shown as two ticks). */
+    @Query("UPDATE messages SET status = 6 WHERE id IN (:ids) AND peerId = :peerId AND fromMe = 1 AND status IN (0, 2)")
+    suspend fun markReadByPeer(ids: List<String>, peerId: String)
+
+    @Query("UPDATE contacts SET picturePath = :path, avatarHash = :hash WHERE peerId = :peerId")
+    suspend fun setAvatar(peerId: String, path: String, hash: String)
+
     @Query("SELECT id FROM messages WHERE peerId = :peerId")
     suspend fun idsForPeer(peerId: String): List<String>
 
     @Query("DELETE FROM messages WHERE id = :id")
     suspend fun deleteMessage(id: String)
 
-    @Query("DELETE FROM messages WHERE peerId = :peerId AND kind != 3")
+    @Query("DELETE FROM messages WHERE peerId = :peerId AND kind < 3")
     suspend fun deleteConversation(peerId: String)
 }
 
@@ -271,7 +284,7 @@ interface GroupDao {
         ProfileEntity::class, ContactEntity::class, MessageEntity::class,
         GroupEntity::class, GroupMemberEntity::class, GroupOutboxEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class ProxiDatabase : RoomDatabase() {
@@ -286,7 +299,7 @@ abstract class ProxiDatabase : RoomDatabase() {
         fun get(context: Context): ProxiDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(
                 context.applicationContext, ProxiDatabase::class.java, "proxi.db"
-            ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6).fallbackToDestructiveMigration().build().also { instance = it }
+            ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7).fallbackToDestructiveMigration().build().also { instance = it }
         }
     }
 }
@@ -335,5 +348,12 @@ val MIGRATION_5_6 = object : Migration(5, 6) {
             "CREATE TABLE IF NOT EXISTS group_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, messageId TEXT NOT NULL, " +
                 "groupId TEXT NOT NULL, recipientId TEXT NOT NULL, plaintext TEXT NOT NULL)"
         )
+    }
+}
+
+val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE contacts ADD COLUMN picturePath TEXT")
+        db.execSQL("ALTER TABLE contacts ADD COLUMN avatarHash TEXT")
     }
 }

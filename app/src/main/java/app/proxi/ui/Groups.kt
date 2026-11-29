@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -27,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -38,6 +41,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -72,7 +76,9 @@ import app.proxi.data.ProxiDatabase
 import app.proxi.data.SettingsStore
 import app.proxi.translate.TranslationService
 import app.proxi.translate.TranslationUi
-import app.proxi.ui.theme.BubbleGrey
+import app.proxi.ui.theme.LocalBubbles
+import app.proxi.ui.theme.contrastOn
+import app.proxi.data.ContactEntity
 import app.proxi.wireless.GroupManager
 import app.proxi.wireless.NearbyManager
 import kotlinx.coroutines.Dispatchers
@@ -363,7 +369,7 @@ private fun InviteView(g: GroupEntity, vm: GroupViewModel, onBack: () -> Unit) {
             Text("No messages yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
             preview.forEach { (who, ts, text) ->
-                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(BubbleGrey).padding(12.dp)) {
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceVariant).padding(12.dp)) {
                     Text("$who  ·  ${groupTime(ts)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(text)
                 }
@@ -394,10 +400,14 @@ private fun GroupChatView(g: GroupEntity, vm: GroupViewModel, onBack: () -> Unit
     val members by vm.members.collectAsStateWithLifecycle()
     val translation by vm.translation.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
+    var showEmoji by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
     val tooLong = input.toByteArray(Charsets.UTF_8).size > MAX_GROUP_TEXT_BYTES
     val active = g.status == GroupManager.ACTIVE
+    val wallpaper = rememberWallpaperModifier()
+    val contacts by contactsState()
+    var profileFor by remember { mutableStateOf<String?>(null) }
 
     DisposableEffect(g.groupId) {
         NearbyManager.activeChat = "g:${g.groupId}"
@@ -409,7 +419,7 @@ private fun GroupChatView(g: GroupEntity, vm: GroupViewModel, onBack: () -> Unit
         vm.markRead()
     }
 
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+    Column(Modifier.fillMaxSize().then(wallpaper).systemBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             Avatar(null, g.name, 40.dp)
@@ -428,18 +438,23 @@ private fun GroupChatView(g: GroupEntity, vm: GroupViewModel, onBack: () -> Unit
             items(messages, key = { it.id }) { m ->
                 GroupBubble(
                     m,
+                    senderContact = contacts.firstOrNull { it.peerId == m.senderId },
+                    onAvatar = { profileFor = m.senderId },
                     onCopy = { clipboard.setText(AnnotatedString(m.text)) },
                     onTranslate = { vm.translate(m) },
                     onDelete = { vm.deleteMessage(m) }
                 )
             }
         }
+        profileFor?.let { id -> ProfileDialog(contacts.firstOrNull { it.peerId == id }, members.firstOrNull { it.peerId == id }?.name ?: "Member") { profileFor = null } }
         translation?.let { TranslationPanel(it, onClose = { vm.closeTranslation() }) }
+        if (showEmoji && active) EmojiPicker { input += it }
         if (tooLong) {
             Text("Too long to send over Bluetooth. Please shorten the message.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp))
         }
         if (active) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                IconButton(onClick = { showEmoji = !showEmoji }) { Icon(Icons.Filled.EmojiEmotions, "Emoji") }
                 OutlinedTextField(value = input, onValueChange = { input = it }, placeholder = { Text("Message the group") }, maxLines = 4, modifier = Modifier.weight(1f))
                 IconButton(enabled = input.isNotBlank() && !tooLong, onClick = { vm.send(input); input = "" }) {
                     Icon(Icons.AutoMirrored.Filled.Send, "Send")
@@ -457,34 +472,53 @@ private fun GroupChatView(g: GroupEntity, vm: GroupViewModel, onBack: () -> Unit
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun GroupBubble(m: MessageEntity, onCopy: () -> Unit, onTranslate: () -> Unit, onDelete: () -> Unit) {
+private fun GroupBubble(
+    m: MessageEntity,
+    senderContact: ContactEntity?,
+    onAvatar: () -> Unit,
+    onCopy: () -> Unit,
+    onTranslate: () -> Unit,
+    onDelete: () -> Unit
+) {
     var menu by remember { mutableStateOf(false) }
+    val bubbles = LocalBubbles.current
+    val bubbleColor = if (m.fromMe) bubbles.sent else bubbles.received
+    val textColor = contrastOn(bubbleColor)
+    val subColor = textColor.copy(alpha = 0.7f)
     val status = when {
         !m.fromMe -> ""
         m.rcptTotal == 0 -> ""
         m.status == 2 -> "Delivered to all"
         else -> "Delivered to ${m.rcptDelivered} of ${m.rcptTotal}"
     }
-    Box(Modifier.fillMaxWidth(), contentAlignment = if (m.fromMe) Alignment.CenterEnd else Alignment.CenterStart) {
-        Column(
-            Modifier
-                .widthIn(max = 300.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(if (m.fromMe) Color(0xFF3A3A3A) else BubbleGrey)
-                .combinedClickable(onClick = {}, onLongClick = { menu = true })
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = if (m.fromMe) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
+    ) {
+        if (!m.fromMe) {
+            ContactAvatar(senderContact, m.senderName ?: "Member", 32.dp, onAvatar)
+            Spacer(Modifier.width(6.dp))
+        }
+        Surface(
+            color = bubbleColor,
+            contentColor = textColor,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.widthIn(max = 280.dp).combinedClickable(onClick = {}, onLongClick = { menu = true })
         ) {
-            if (!m.fromMe) Text(m.senderName ?: "Member", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(m.text)
-            Text(
-                groupTime(m.timestamp) + if (status.isNotEmpty()) "  ·  $status" else "",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                DropdownMenuItem(text = { Text("Copy") }, onClick = { onCopy(); menu = false })
-                DropdownMenuItem(text = { Text("Translate") }, onClick = { onTranslate(); menu = false })
-                DropdownMenuItem(text = { Text("Delete for me") }, onClick = { onDelete(); menu = false })
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                if (!m.fromMe) Text(m.senderName ?: "Member", style = MaterialTheme.typography.labelMedium, color = subColor)
+                Text(m.text)
+                Text(
+                    groupTime(m.timestamp) + if (status.isNotEmpty()) "  \u00B7  $status" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = subColor
+                )
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Copy") }, onClick = { onCopy(); menu = false })
+                    DropdownMenuItem(text = { Text("Translate") }, onClick = { onTranslate(); menu = false })
+                    DropdownMenuItem(text = { Text("Delete for me") }, onClick = { onDelete(); menu = false })
+                }
             }
         }
     }
@@ -500,6 +534,8 @@ fun GroupInfoScreen(groupId: String, onBack: () -> Unit, onLeftOrDeleted: () -> 
     val nearby by NearbyManager.users.collectAsStateWithLifecycle()
     val g = group
     var editing by remember { mutableStateOf(false) }
+    val contacts by contactsState()
+    var profileFor by remember { mutableStateOf<String?>(null) }
     var adding by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf("") }
     val selected = remember { mutableStateListOf<String>() }
@@ -533,6 +569,8 @@ fun GroupInfoScreen(groupId: String, onBack: () -> Unit, onLeftOrDeleted: () -> 
         Text("Members", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 8.dp))
         members.forEach { m ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                ContactAvatar(contacts.firstOrNull { it.peerId == m.peerId }, m.name, 36.dp) { profileFor = m.peerId }
+                Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(m.name + if (m.peerId == me) " (you)" else "")
                     val tag = when {
@@ -567,6 +605,8 @@ fun GroupInfoScreen(groupId: String, onBack: () -> Unit, onLeftOrDeleted: () -> 
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
+
+    profileFor?.let { id -> ProfileDialog(contacts.firstOrNull { it.peerId == id }, members.firstOrNull { it.peerId == id }?.name ?: "Member") { profileFor = null } }
 
     if (editing) {
         var name by remember { mutableStateOf(g.name) }

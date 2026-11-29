@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NearMe
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Translate
@@ -49,6 +50,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.proxi.data.NotifPrefs
+import app.proxi.wireless.NearbyUser
 import app.proxi.data.ProfileEntity
 import app.proxi.data.SettingsStore
 import app.proxi.wireless.NearbyManager
@@ -69,6 +71,7 @@ fun MainScreen(
     onNotifications: () -> Unit,
     onPrivacy: () -> Unit,
     onTranslation: () -> Unit,
+    onAppearance: () -> Unit,
     onOpenGroup: (String) -> Unit,
     onCreateGroup: () -> Unit,
     onOpenChat: (String) -> Unit
@@ -77,7 +80,7 @@ fun MainScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
-            NavigationBar(containerColor = Color(0xFF0A0A0A)) {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                 Tab.entries.forEach { t ->
                     NavigationBarItem(
                         selected = tab == t,
@@ -85,11 +88,11 @@ fun MainScreen(
                         icon = { Icon(t.icon, contentDescription = t.label) },
                         label = { Text(t.label) },
                         colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = Color.White,
-                            selectedTextColor = Color.White,
-                            unselectedIconColor = Color(0xFF9E9E9E),
-                            unselectedTextColor = Color(0xFF9E9E9E),
-                            indicatorColor = Color(0xFF2A2A2A)
+                            selectedIconColor = MaterialTheme.colorScheme.onSurface,
+                            selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            indicatorColor = MaterialTheme.colorScheme.surfaceVariant
                         )
                     )
                 }
@@ -101,7 +104,7 @@ fun MainScreen(
                 Tab.Nearby -> NearbyTab(onOpenChat)
                 Tab.Messages -> MessagesTab(onOpenChat)
                 Tab.Groups -> GroupsTab(onOpenGroup, onCreateGroup)
-                Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits, onNotifications, onPrivacy, onTranslation)
+                Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits, onNotifications, onPrivacy, onTranslation, onAppearance)
             }
         }
     }
@@ -109,6 +112,8 @@ fun MainScreen(
 
 @Composable
 private fun NearbyTab(onOpenChat: (String) -> Unit) {
+    val contacts by contactsState()
+    var profileFor by remember { mutableStateOf<NearbyUser?>(null) }
     val appPrefs by SettingsStore.flow(LocalContext.current).collectAsStateWithLifecycle(NotifPrefs())
     val users by NearbyManager.users.collectAsStateWithLifecycle()
     val btOn by NearbyManager.bluetoothOn.collectAsStateWithLifecycle()
@@ -118,6 +123,7 @@ private fun NearbyTab(onOpenChat: (String) -> Unit) {
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Nearby", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 20.dp))
+        profileFor?.let { u -> ProfileDialog(contacts.firstOrNull { it.peerId == u.peerId }, u.name) { profileFor = null } }
         if (appPrefs.invisible) {
             Text(
                 "Invisible mode is on: other people cannot find you. You can still message people you have chatted with when they are nearby.",
@@ -152,7 +158,7 @@ private fun NearbyTab(onOpenChat: (String) -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Avatar(null, u.name, 48.dp)
+                        ContactAvatar(contacts.firstOrNull { it.peerId == u.peerId }, u.name, 48.dp) { profileFor = u }
                         Column(Modifier.weight(1f)) {
                             Text((if (u.favourite) "\u2605 " else "") + u.name + (u.age?.let { ", $it" } ?: ""), style = MaterialTheme.typography.titleMedium)
                             Text(u.status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
@@ -189,7 +195,8 @@ private fun SettingsTab(
     onCredits: () -> Unit,
     onNotifications: () -> Unit,
     onPrivacy: () -> Unit,
-    onTranslation: () -> Unit
+    onTranslation: () -> Unit,
+    onAppearance: () -> Unit
 ) {
     val context = LocalContext.current
     val version = remember(context) {
@@ -211,6 +218,13 @@ private fun SettingsTab(
             leadingContent = { Icon(Icons.Filled.Notifications, null) },
             headlineContent = { Text("Notifications") },
             supportingContent = { Text("Messages, sound, vibration and background mode") }
+        )
+        ListItem(
+            modifier = Modifier.clickable(onClick = onAppearance),
+            colors = transparent,
+            leadingContent = { Icon(Icons.Filled.Palette, null) },
+            headlineContent = { Text("Appearance") },
+            supportingContent = { Text("Dark or light, bubble colours, chat wallpaper") }
         )
         ListItem(
             modifier = Modifier.clickable(onClick = onTranslation),

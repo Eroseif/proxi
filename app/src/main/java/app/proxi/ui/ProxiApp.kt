@@ -7,7 +7,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -31,6 +34,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import app.proxi.data.NotifPrefs
+import app.proxi.games.GameCatalog
+import app.proxi.wireless.GameManager
 import app.proxi.data.ProfileEntity
 import app.proxi.data.SettingsStore
 import app.proxi.wireless.DiagnosticsPermissions
@@ -72,9 +77,25 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
     val prefs by SettingsStore.flow(context).collectAsStateWithLifecycle(NotifPrefs())
     val backgroundOn by rememberUpdatedState(prefs.background)
     val openChat by IntentRouter.chat.collectAsStateWithLifecycle()
+    val gameSession by GameManager.session.collectAsStateWithLifecycle()
+    val gameInvite by GameManager.incomingInvite.collectAsStateWithLifecycle()
 
-    LaunchedEffect(profile) {
-        NearbyManager.setProfile(profile.name, profile.age, profile.showAge)
+    // A game starts (we invited someone, or accepted an invitation): show the game screen.
+    LaunchedEffect(gameSession?.id) {
+        if (gameSession != null) nav.navigate("game") { launchSingleTop = true }
+    }
+    gameInvite?.let { inv ->
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("${inv.peerName} invites you to play") },
+            text = { Text(GameCatalog.title(inv.gameId)) },
+            confirmButton = { TextButton(onClick = { GameManager.accept() }) { Text("Play") } },
+            dismissButton = { TextButton(onClick = { GameManager.decline() }) { Text("Decline") } }
+        )
+    }
+
+    LaunchedEffect(profile, profile.picturePath?.let { java.io.File(it).lastModified() }) {
+        NearbyManager.setProfile(profile.name, profile.age, profile.showAge, profile.showPicture, profile.picturePath)
     }
     // Background mode: a foreground service keeps discovery running while the app is closed.
     LaunchedEffect(prefs.background) {
@@ -111,6 +132,7 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
                 onNotifications = { nav.navigate("notifications") },
                 onPrivacy = { nav.navigate("privacy") },
                 onTranslation = { nav.navigate("translation") },
+                onAppearance = { nav.navigate("appearance") },
                 onOpenGroup = { id -> nav.navigate("group/$id") },
                 onCreateGroup = { nav.navigate("createGroup") },
                 onOpenChat = { id -> nav.navigate("chat/$id") }
@@ -133,6 +155,8 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
         composable("notifications") { NotificationSettingsScreen(onBack = { nav.popBackStack() }) }
         composable("privacy") { PrivacyScreen(onBack = { nav.popBackStack() }) }
         composable("translation") { TranslationSettingsScreen(onBack = { nav.popBackStack() }) }
+        composable("appearance") { AppearanceScreen(onBack = { nav.popBackStack() }) }
+        composable("game") { GameScreen(onClose = { nav.popBackStack() }) }
         composable("createGroup") {
             CreateGroupScreen(
                 onBack = { nav.popBackStack() },

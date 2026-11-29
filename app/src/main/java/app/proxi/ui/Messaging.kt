@@ -44,8 +44,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
 import androidx.compose.material3.AlertDialog
@@ -55,6 +57,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -92,7 +95,10 @@ import app.proxi.data.ProxiDatabase
 import app.proxi.data.SettingsStore
 import app.proxi.translate.TranslationService
 import app.proxi.translate.TranslationUi
-import app.proxi.ui.theme.BubbleGrey
+import app.proxi.ui.theme.LocalBubbles
+import app.proxi.ui.theme.contrastOn
+import app.proxi.games.GameCatalog
+import app.proxi.wireless.GameManager
 import app.proxi.wireless.NearbyManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -313,7 +319,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Delivered messages need an acknowledged request; undelivered ones just disappear here. */
     fun deleteForEveryone(m: MessageEntity) {
-        if (m.status == 2) {
+        if (m.status == 2 || m.status == 6) {
             viewModelScope.launch(Dispatchers.IO) {
                 dao.setStatus(m.id, 5)
                 NearbyManager.pump()
@@ -346,7 +352,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun markRead() {
         val id = peer.value
         if (id.isEmpty()) return
-        viewModelScope.launch(Dispatchers.IO) { dao.markRead(id) }
+        viewModelScope.launch(Dispatchers.IO) {
+            val unread = dao.unreadIds(id)
+            dao.markRead(id)
+            if (unread.isNotEmpty()) NearbyManager.sendReadReceipts(id, unread) // two ticks for them (if receipts are on)
+        }
     }
 
     fun deleteMessage(m: MessageEntity) {
@@ -377,6 +387,8 @@ fun MessagesTab(onOpenChat: (String) -> Unit, vm: MessagesViewModel = viewModel(
     val hits by vm.hits.collectAsStateWithLifecycle()
     val query by vm.query.collectAsStateWithLifecycle()
     var toDelete by remember { mutableStateOf<ConversationRow?>(null) }
+    val contacts by contactsState()
+    var profileFor by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
         Text("Messages", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.padding(top = 20.dp, bottom = 12.dp))
@@ -401,7 +413,7 @@ fun MessagesTab(onOpenChat: (String) -> Unit, vm: MessagesViewModel = viewModel(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    Avatar(null, r.name, 48.dp)
+                    ContactAvatar(contacts.firstOrNull { it.peerId == r.peerId }, r.name, 48.dp) { profileFor = r.peerId }
                     Column(Modifier.weight(1f)) {
                         Text((if (r.favourite) "\u2605 " else "") + r.name, style = MaterialTheme.typography.titleMedium)
                         Text(
@@ -436,6 +448,8 @@ fun MessagesTab(onOpenChat: (String) -> Unit, vm: MessagesViewModel = viewModel(
         }
     }
 
+    profileFor?.let { id -> ProfileDialog(contacts.firstOrNull { it.peerId == id }, "Profile") { profileFor = null } }
+
     toDelete?.let { r ->
         AlertDialog(
             onDismissRequest = { toDelete = null },
@@ -466,11 +480,15 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
     var previewUri by rememberSaveable { mutableStateOf<Uri?>(null) }
     var viewing by remember { mutableStateOf<MessageEntity?>(null) }
     var showSecurity by remember { mutableStateOf(false) }
+    var showProfile by remember { mutableStateOf(false) }
+    var showEmoji by remember { mutableStateOf(false) }
     var overflow by remember { mutableStateOf(false) }
     var confirmBlock by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
     val name = contact?.name ?: "Chat"
+    val wallpaper = rememberWallpaperModifier()
+    var showGames by remember { mutableStateOf(false) }
     val tooLong = input.toByteArray(Charsets.UTF_8).size > MAX_TEXT_BYTES
 
     val recorder = remember { VoiceRecorder(context) }
@@ -538,11 +556,12 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
         }
     }
 
-    Column(Modifier.fillMaxSize().systemBarsPadding().imePadding()) {
+    Column(Modifier.fillMaxSize().then(wallpaper).systemBarsPadding().imePadding()) {
         Row(Modifier.padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-            Avatar(null, name, 40.dp)
+            ContactAvatar(contact, name, 40.dp) { showProfile = true }
             Text(name, Modifier.weight(1f).padding(start = 12.dp), style = MaterialTheme.typography.titleMedium)
+            IconButton(onClick = { showGames = true }) { Icon(Icons.Filled.SportsEsports, "Play a game") }
             IconButton(onClick = { vm.toggleFavourite() }) {
                 Icon(if (contact?.favourite == true) Icons.Filled.Star else Icons.Filled.StarBorder, "Favourite")
             }
@@ -564,6 +583,9 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
             items(messages, key = { it.id }) { m ->
                 MessageBubble(
                     m,
+                    avatarContact = contact,
+                    avatarName = name,
+                    onAvatar = { showProfile = true },
                     onCopy = { clipboard.setText(AnnotatedString(m.text)) },
                     onDelete = { vm.deleteMessage(m) },
                     onDeleteEveryone = { vm.deleteForEveryone(m) },
@@ -573,6 +595,7 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
             }
         }
         translation?.let { TranslationPanel(it, onClose = { vm.closeTranslation() }) }
+        if (showEmoji) EmojiPicker { input += it }
         if (tooLong) {
             Text(
                 "Too long to send over Bluetooth. Please shorten the message.",
@@ -589,6 +612,7 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
             IconButton(enabled = !recording, onClick = {
                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }) { Icon(Icons.Filled.AddPhotoAlternate, "Send picture") }
+            IconButton(enabled = !recording, onClick = { showEmoji = !showEmoji }) { Icon(Icons.Filled.EmojiEmotions, "Emoji") }
             if (recording) {
                 Row(
                     Modifier.weight(1f).padding(horizontal = 8.dp),
@@ -695,6 +719,39 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
         )
     }
 
+    if (showProfile) ProfileDialog(contact, name) { showProfile = false }
+
+    if (showGames) {
+        AlertDialog(
+            onDismissRequest = { showGames = false },
+            title = { Text("Play a game with $name") },
+            text = {
+                Column {
+                    GameCatalog.all.forEach { g ->
+                        Column(
+                            Modifier.fillMaxWidth().clickable {
+                                showGames = false
+                                val reason = GameManager.canPlayWith(peerId)
+                                if (reason != null) Toast.makeText(context, reason, Toast.LENGTH_LONG).show()
+                                else GameManager.invite(peerId, name, g.id)
+                            }.padding(vertical = 10.dp)
+                        ) {
+                            Text(g.title, style = MaterialTheme.typography.titleMedium)
+                            Text(g.blurb, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Text(
+                        "Games run over the fast Bluetooth channel, so you both need to be nearby. They are encrypted like your messages.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { showGames = false }) { Text("Close") } }
+        )
+    }
+
     if (confirmBlock) {
         AlertDialog(
             onDismissRequest = { confirmBlock = false },
@@ -737,7 +794,7 @@ private fun ImageContent(m: MessageEntity, onOpen: () -> Unit) {
     } else {
         val pct = if (m.sizeBytes > 0) m.progress * 100 / m.sizeBytes else 0
         Box(
-            Modifier.width(220.dp).size(width = 220.dp, height = 120.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF1A1A1A)),
+            Modifier.width(220.dp).size(width = 220.dp, height = 120.dp).clip(RoundedCornerShape(12.dp)).background(MaterialTheme.colorScheme.surfaceVariant),
             contentAlignment = Alignment.Center
         ) { Text("Receiving picture... $pct%", color = MaterialTheme.colorScheme.onSurfaceVariant) }
     }
@@ -747,6 +804,9 @@ private fun ImageContent(m: MessageEntity, onOpen: () -> Unit) {
 @Composable
 private fun MessageBubble(
     m: MessageEntity,
+    avatarContact: ContactEntity?,
+    avatarName: String,
+    onAvatar: () -> Unit,
     onCopy: () -> Unit,
     onDelete: () -> Unit,
     onDeleteEveryone: () -> Unit,
@@ -754,41 +814,63 @@ private fun MessageBubble(
     onOpenImage: () -> Unit
 ) {
     var menu by remember { mutableStateOf(false) }
+    val bubbles = LocalBubbles.current
+    val bubbleColor = if (m.fromMe) bubbles.sent else bubbles.received
+    val textColor = contrastOn(bubbleColor)
+    val subColor = textColor.copy(alpha = 0.7f)
     val pct = if (m.sizeBytes > 0) m.progress * 100 / m.sizeBytes else 0
     val statusText = when {
         m.fromMe && m.status == 5 -> "Deleting for everyone... waiting for them to be nearby"
-        m.fromMe && m.status == 2 -> "Delivered"
+        m.fromMe && (m.status == 2 || m.status == 6) -> ""
         m.fromMe && m.status == 3 -> "Failed"
         m.fromMe && m.kind != 0 && m.progress > 0 -> "Sending $pct%"
         m.fromMe -> "Waiting for them to be nearby"
         m.kind != 0 && m.filePath == null -> "Receiving $pct%"
         else -> ""
     }
-    Box(Modifier.fillMaxWidth(), contentAlignment = if (m.fromMe) Alignment.CenterEnd else Alignment.CenterStart) {
-        Column(
-            Modifier
-                .widthIn(max = 300.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(if (m.fromMe) Color(0xFF3A3A3A) else BubbleGrey)
-                .combinedClickable(onClick = {}, onLongClick = { menu = true })
-                .padding(horizontal = 14.dp, vertical = 8.dp)
+    Row(
+        Modifier.fillMaxWidth(),
+        horizontalArrangement = if (m.fromMe) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.Bottom
+    ) {
+        if (!m.fromMe) {
+            // Their profile circle: tap it to see their profile (works with or without a picture).
+            ContactAvatar(avatarContact, avatarName, 32.dp, onAvatar)
+            Spacer(Modifier.width(6.dp))
+        }
+        Surface(
+            color = bubbleColor,
+            contentColor = textColor,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.widthIn(max = 280.dp).combinedClickable(onClick = {}, onLongClick = { menu = true })
         ) {
-            when (m.kind) {
-                1 -> ImageContent(m, onOpenImage)
-                2 -> VoiceContent(m)
-                else -> Text(m.text)
-            }
-            Text(
-                formatTime(m.timestamp) + if (statusText.isNotEmpty()) "  ·  $statusText" else "",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                if (m.kind == 0) DropdownMenuItem(text = { Text("Copy") }, onClick = { onCopy(); menu = false })
-                if (m.kind == 0) DropdownMenuItem(text = { Text("Translate") }, onClick = { onTranslate(); menu = false })
-                DropdownMenuItem(text = { Text("Delete for me") }, onClick = { onDelete(); menu = false })
-                if (m.fromMe && m.status != 5) {
-                    DropdownMenuItem(text = { Text("Delete for everyone") }, onClick = { onDeleteEveryone(); menu = false })
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                when (m.kind) {
+                    1 -> ImageContent(m, onOpenImage)
+                    2 -> VoiceContent(m)
+                    else -> Text(m.text)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        formatTime(m.timestamp) + if (statusText.isNotEmpty()) "  \u00B7  $statusText" else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = subColor
+                    )
+                    // One tick: delivered to their phone. Two blue ticks: they have read it.
+                    if (m.fromMe && m.status == 2) {
+                        Text("  \u2713", style = MaterialTheme.typography.labelMedium, color = subColor)
+                    }
+                    if (m.fromMe && m.status == 6) {
+                        Text("  \u2713\u2713", style = MaterialTheme.typography.labelMedium, color = Color(0xFF4FC3F7))
+                    }
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    if (m.kind == 0) DropdownMenuItem(text = { Text("Copy") }, onClick = { onCopy(); menu = false })
+                    if (m.kind == 0) DropdownMenuItem(text = { Text("Translate") }, onClick = { onTranslate(); menu = false })
+                    DropdownMenuItem(text = { Text("Delete for me") }, onClick = { onDelete(); menu = false })
+                    if (m.fromMe && m.status != 5) {
+                        DropdownMenuItem(text = { Text("Delete for everyone") }, onClick = { onDeleteEveryone(); menu = false })
+                    }
                 }
             }
         }

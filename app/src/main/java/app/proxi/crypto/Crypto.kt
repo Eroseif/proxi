@@ -194,6 +194,18 @@ object Crypto {
         }
     }
 
+    // ---------- live game channel ----------
+    fun randomBytes(n: Int): ByteArray = ByteArray(n).also { random.nextBytes(it) }
+
+    /** AES-256-GCM for small live packets; the caller guarantees a unique 12-byte nonce per packet. */
+    fun aeadSeal(key: ByteArray, nonce: ByteArray, data: ByteArray): ByteArray = gcm(true, key, nonce, ByteArray(0), data)
+
+    fun aeadOpen(key: ByteArray, nonce: ByteArray, data: ByteArray): ByteArray? = try {
+        gcm(false, key, nonce, ByteArray(0), data)
+    } catch (e: Exception) {
+        null
+    }
+
     // ---------- files (pictures, voice) ----------
     /** Returns the encrypted blob (IV + ciphertext + tag) and its random 256-bit key. */
     fun encryptFile(plain: ByteArray): Pair<ByteArray, ByteArray> {

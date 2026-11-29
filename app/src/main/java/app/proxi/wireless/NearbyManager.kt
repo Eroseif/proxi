@@ -6,6 +6,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.net.Uri
 import android.os.SystemClock
 import android.util.Base64
 import androidx.core.content.ContextCompat
@@ -20,6 +22,7 @@ import app.proxi.data.MessageEntity
 import app.proxi.data.NotifPrefs
 import app.proxi.data.ProxiDatabase
 import app.proxi.data.SettingsStore
+import app.proxi.ui.ImageUtil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -67,6 +70,8 @@ object NearbyManager {
     @Volatile private var ident: Crypto.Identity? = null
     @Volatile private var myName = ""
     @Volatile private var incomingId = ""
+    @Volatile private var myAvatar: File? = null
+    private val lastAvatarRequest = HashMap<String, String>()
     @Volatile private var incomingReceived = 0
     @Volatile var activeChat: String? = null
     @Volatile private var blockedIds: Set<String> = emptySet()
@@ -142,19 +147,40 @@ object NearbyManager {
         )
     }
 
-    /** Publishes our name, optional age and public key to people who connect to us. */
-    fun setProfile(name: String, age: Int?, showAge: Boolean) {
+    /** Publishes our name, optional age, public key and picture fingerprint to people who connect to us. */
+    fun setProfile(name: String, age: Int?, showAge: Boolean, showPicture: Boolean, picturePath: String?) {
         val c = appContext ?: return
         myName = name
         engine?.profileName = name
         scope.launch {
             val i = withContext(Dispatchers.IO) { Crypto.identity(c) }
             ident = i
+            val avatar = withContext(Dispatchers.IO) {
+                if (showPicture && picturePath != null) makeAvatar(c, File(picturePath)) else null
+            }
+            myAvatar = avatar
+            val hash = if (avatar == null) "" else withContext(Dispatchers.IO) { sha256Hex(avatar.readBytes()) }
             engine?.profilePayload = i.id + "\n" + name + "\n" + (if (showAge && age != null) age.toString() else "") +
-                "\n" + Base64.encodeToString(i.pub, Base64.NO_WRAP) + "\n"
+                "\n" + Base64.encodeToString(i.pub, Base64.NO_WRAP) + "\n" + hash + "\n"
             pump()
         }
     }
+
+    /** A small (256 px) copy of the profile picture, so it crosses the link in a moment. */
+    private fun makeAvatar(c: Context, src: File): File? = try {
+        if (!src.exists()) {
+            null
+        } else {
+            val bmp = ImageUtil.decode(c, Uri.fromFile(src), 256)
+            val out = File(c.filesDir, "avatar_small.jpg")
+            out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+            out
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun sha256Hex(b: ByteArray) = MessageDigest.getInstance("SHA-256").digest(b).joinToString("") { "%02x".format(it) }
 
     fun start(): Boolean {
         wanted = true
@@ -212,6 +238,29 @@ object NearbyManager {
         }.sortedWith(compareByDescending<NearbyUser> { it.favourite }.thenByDescending { it.rssi })
     }
 
+    private fun profFor(peerId: String): Prof? {
+        val present = blePeers.value
+        return profiles.entries.firstOrNull { e -> e.value.peerId == peerId && present.any { it.token == e.key } }?.value
+    }
+
+    fun peerForId(peerId: String): BlePeer? = peerFor(peerId)
+    fun psmFor(peerId: String): Int = profFor(peerId)?.psm ?: 0
+    fun pubFor(peerId: String): ByteArray? = profFor(peerId)?.pub
+
+    fun connectGame(
+        peer: BlePeer, psm: Int, header: ByteArray, onFail: (String) -> Unit,
+        onConnected: (java.io.DataInputStream, java.io.DataOutputStream, () -> Unit) -> Unit
+    ) {
+        engine?.connectGameStream(peer, psm, header, onFail, onConnected)
+    }
+
+    /** Queues a small encrypted message (read receipt, avatar request, game invitation) for [peerId]. */
+    suspend fun queueSmall(peerId: String, plaintext: String) {
+        val gd = groupDao ?: return
+        gd.addOutbox(GroupOutboxEntity(messageId = "", groupId = "", recipientId = peerId, plaintext = plaintext))
+        pump()
+    }
+
     private fun peerFor(peerId: String): BlePeer? {
         val present = blePeers.value
         val token = profiles.entries.firstOrNull { e -> e.value.peerId == peerId && present.any { it.token == e.key } }?.key
@@ -260,16 +309,23 @@ object NearbyManager {
                     val pub = try { Base64.decode(parts[3], Base64.NO_WRAP) } catch (e: Exception) { null }
                     // The ID must be the hash of the public key, otherwise someone is claiming an ID that is not theirs.
                     if (pub != null && pub.size == 65 && Crypto.idOf(pub) == parts[0]) {
-                        val prof = Prof(parts[0], parts[1].take(30), parts[2].toIntOrNull(), pub, parts.getOrNull(4)?.trim()?.toIntOrNull() ?: 0)
+                        val prof = Prof(parts[0], parts[1].take(30), parts[2].toIntOrNull(), pub, parts.getOrNull(5)?.trim()?.toIntOrNull() ?: 0)
                         profiles[target.token] = prof
                         scope.launch(Dispatchers.IO) {
                             val old = dao?.contact(prof.peerId)
                             dao?.upsertContact(
                                 ContactEntity(
                                     prof.peerId, prof.name, prof.age, System.currentTimeMillis(), parts[3],
-                                    old?.blocked == true, old?.favourite == true
+                                    old?.blocked == true, old?.favourite == true, old?.picturePath, old?.avatarHash
                                 )
                             )
+                            // They share a picture we do not have (or a newer one): ask for it once.
+                            val hash = parts.getOrNull(4)?.trim() ?: ""
+                            if (hash.isNotEmpty() && old?.avatarHash != hash && lastAvatarRequest[prof.peerId] != hash) {
+                                lastAvatarRequest[prof.peerId] = hash
+                                groupDao?.addOutbox(GroupOutboxEntity(messageId = "", groupId = "", recipientId = prof.peerId, plaintext = "P\n$hash"))
+                                pump()
+                            }
                         }
                         addLog("Nearby: ${prof.name} is nearby")
                     } else {
@@ -327,7 +383,7 @@ object NearbyManager {
                 if (ok) {
                     withContext(Dispatchers.IO) {
                         dao?.completeOutgoing(m.id)
-                        if (m.kind == 3) dao?.deleteMessage(m.id) // hidden group control message
+                        if (m.kind >= 3) dao?.deleteMessage(m.id) // hidden control or picture message
                     }
                     runCatching { blob.delete() }
                 }
@@ -426,6 +482,54 @@ object NearbyManager {
         }
     }
 
+    /** Encrypts [plain] into a hidden file for [recipientId]; delivered like any attachment when they are nearby. */
+    suspend fun queueHidden(recipientId: String, kind: Int, plain: ByteArray) {
+        val c = appContext ?: return
+        val (blob, key) = Crypto.encryptFile(plain)
+        val id = java.util.UUID.randomUUID().toString()
+        outboxFile(c, id).apply { parentFile?.mkdirs() }.writeBytes(blob)
+        val sha = sha256Hex(blob)
+        dao?.insertMessage(
+            MessageEntity(
+                id, recipientId, true, "", System.currentTimeMillis(), 0, true,
+                kind = kind, sizeBytes = blob.size, sha256 = sha, fileKey = Base64.encodeToString(key, Base64.NO_WRAP)
+            )
+        )
+    }
+
+    /** Tells the sender which of their messages we have now read (two ticks). Only if read receipts are on. */
+    suspend fun sendReadReceipts(peerId: String, ids: List<String>) {
+        if (!prefs.readReceipts || ids.isEmpty()) return
+        val gd = groupDao ?: return
+        ids.chunked(6).forEach { chunk ->
+            gd.addOutbox(GroupOutboxEntity(messageId = "", groupId = "", recipientId = peerId, plaintext = "R\n" + chunk.joinToString("\n")))
+        }
+        pump()
+    }
+
+    private fun handleReceipt(frame: String, opened: Crypto.Opened): Boolean {
+        val ids = frame.split("\n").drop(1).filter { it.length in 1..64 }.take(10)
+        val d = dao ?: return false
+        return try {
+            runBlocking(Dispatchers.IO) { d.markReadByPeer(ids, opened.senderId) } // only our messages to that person
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    private fun handleAvatarRequest(opened: Crypto.Opened): Boolean {
+        if (opened.senderId in blockedIds) return false
+        val f = myAvatar ?: return true // not sharing a picture
+        return try {
+            runBlocking(Dispatchers.IO) { if (f.exists()) queueHidden(opened.senderId, 4, f.readBytes()) }
+            pump()
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
     private fun attachmentNote(kind: Int) = if (kind == 1) "Sent you a picture" else "Sent you a voice message"
 
     /** Posts a local notification unless the user is already looking at that chat. */
@@ -441,7 +545,7 @@ object NearbyManager {
         if (ident != null) return
         scope.launch {
             val p = withContext(Dispatchers.IO) { ProxiDatabase.get(c).profileDao().get() }
-            if (p != null && ident == null) setProfile(p.name, p.age, p.showAge)
+            if (p != null && ident == null) setProfile(p.name, p.age, p.showAge, p.showPicture, p.picturePath)
         }
     }
 
@@ -464,6 +568,9 @@ object NearbyManager {
                     plain.startsWith("A\n") -> handleHeader(plain, opened)
                     plain.startsWith("D\n") -> handleDelete(plain, opened)
                     plain.startsWith("G\n") -> GroupManager.receiveGroupTextBlocking(plain, opened)
+                    plain.startsWith("R\n") -> handleReceipt(plain, opened)
+                    plain.startsWith("P\n") -> handleAvatarRequest(opened)
+                    plain.startsWith("Q\n") -> GameManager.onControl(opened.senderId, plain)
                     else -> false
                 }
             }
@@ -530,7 +637,7 @@ object NearbyManager {
         val fileKey = p[9]
         if (fromId != opened.senderId) return false
         if (fromId in blockedIds) return false
-        if (id.length != 36 || kind !in 1..3 || size !in 1..MAX_ATTACHMENT || sha.length != 64 || fileKey.length != 44) return false
+        if (id.length != 36 || kind !in 1..4 || size !in 1..MAX_ATTACHMENT || sha.length != 64 || fileKey.length != 44) return false
         if (fromId == myId) return true
         val d = dao ?: return false
         return try {
@@ -605,6 +712,16 @@ object NearbyManager {
             addLog("Received file failed verification, asking sender to retry")
             return false
         }
+        if (m.kind == 4) {
+            // A profile picture from this contact (only they can send it: the header was authenticated).
+            part.delete()
+            d.deleteMessage(m.id)
+            val dir = File(c.filesDir, "avatars").apply { mkdirs() }
+            val f = File(dir, "${m.peerId}.jpg")
+            f.writeBytes(plain)
+            d.setAvatar(m.peerId, f.absolutePath, sha256Hex(plain))
+            return true
+        }
         if (m.kind == 3) {
             // A group control message: apply it, then forget the hidden carrier row.
             part.delete()
@@ -640,6 +757,10 @@ object NearbyManager {
             din.readFully(hdr)
             val opened = Crypto.open(me, hdr)
             val plain = opened?.let { String(it.plaintext, Charsets.UTF_8) }
+            if (opened != null && plain != null && plain.startsWith("T\n")) {
+                GameManager.onIncomingStream(opened.senderId, plain, din, dout) // a live game connection
+                return
+            }
             if (opened == null || plain == null || !plain.startsWith("A\n") || !handleHeader(plain, opened)) {
                 dout.writeInt(-1)
                 dout.flush()

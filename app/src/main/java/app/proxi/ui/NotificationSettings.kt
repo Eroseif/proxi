@@ -1,6 +1,7 @@
 package app.proxi.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
@@ -61,6 +62,16 @@ fun NotificationSettingsScreen(onBack: () -> Unit) {
             ToggleRow("Sound", prefs.sound, prefs.enabled) { scope.launch { SettingsStore.setSound(context, it) } }
             ToggleRow("Vibration", prefs.vibration, prefs.enabled) { scope.launch { SettingsStore.setVibration(context, it) } }
             Text("Background mode", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 12.dp))
+            Text(
+                "For instant messages while the app is closed, keep Background mode on and let PROXI run without battery limits.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall
+            )
+            OutlinedButton(onClick = {
+                context.startActivity(
+                    Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+                )
+            }) { Text("Allow PROXI to run without battery limits") }
             ToggleRow("Keep receiving messages when the app is closed", prefs.background) {
                 scope.launch { SettingsStore.setBackground(context, it) }
             }

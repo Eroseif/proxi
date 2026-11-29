@@ -79,3 +79,15 @@ Each phone now opens a Bluetooth LE L2CAP data channel (Android 10+) and shares 
 - Leave, block and "delete history from my device" are separate. Blocked groups are listed in Settings -> Privacy.
 - Encryption: every group message is sealed separately to each member's key, so removed members cannot read anything sent afterwards (there is no shared group key to rotate).
 - Limits: a message only reaches a member when the sender's phone is near theirs (no relaying through other members yet); invited people cannot fetch older history after joining; no group picture yet.
+
+## Version 0.2.0 changes
+- **Two ticks** on your messages: one grey tick = delivered to their phone, two blue ticks = they opened the chat and read it. Turn off sending receipts in Settings -> Privacy. Private chats only (groups show "Delivered to X of Y").
+- **Profile pictures**: tap anyone's picture (Nearby, Messages, chat header) to see their profile: picture, name and age, only what they chose to share. Pictures travel as a small 256 px copy, encrypted, requested once per change.
+- **Background mode is now on by default** with a button to exempt PROXI from battery limits (Settings -> Notifications). Messages and notifications arrive while the app is closed, as long as the phones are within Bluetooth range.
+- **Emoji picker** (Smileys, People, Hearts, Gestures, Objects) in private and group chats.
+- **Smaller APK**: code shrinking and resource shrinking in every build, 64-bit (arm64) only.
+
+## Version 0.3.0: appearance, profile circles, games
+- **Settings -> Appearance**: dark or light theme; colours of sent and received bubbles (14 colours each, text colour adapts automatically); chat wallpaper: 7 built-in wallpapers drawn in code (no image files, no extra size) or a photo from your gallery (resized, kept on this phone).
+- **Profile circles** sit beside received messages (private and group chats) and in every list; tap one to open that person's profile, with or without a picture.
+- **Games** (controller icon in a private chat, left of the star): Pong, Air Hockey, Space Battle, Tank Battle. The person you invite gets a Play / Decline prompt. Games run over the fast Bluetooth channel (both phones nearby), the inviting phone runs the game, and every packet is encrypted and authenticated with a per-game key. Chess and Bomberman are planned for the next build.

@@ -326,6 +326,41 @@ class BleEngine(
     }
 
     /**
+     * Opens a live game stream: writes the encrypted header, waits for the other phone's OK, then calls
+     * [onConnected] (which blocks for the whole game). [onFail] is called if the connection could not be made.
+     */
+    fun connectGameStream(
+        peer: BlePeer, psm: Int, header: ByteArray, onFail: (String) -> Unit,
+        onConnected: (DataInputStream, DataOutputStream, () -> Unit) -> Unit
+    ) {
+        Thread {
+            var socket: BluetoothSocket? = null
+            val connected = AtomicBoolean(false)
+            val watchdog = Runnable { if (!connected.get()) runCatching { socket?.close() } }
+            handler.postDelayed(watchdog, 15_000)
+            try {
+                val s = peer.device.createInsecureL2capChannel(psm)
+                socket = s
+                s.connect()
+                val out = DataOutputStream(s.outputStream)
+                val input = DataInputStream(s.inputStream)
+                out.writeInt(header.size)
+                out.write(header)
+                out.flush()
+                if (input.readInt() != 1) throw IOException("the other phone refused")
+                connected.set(true)
+                handler.removeCallbacks(watchdog)
+                onConnected(input, out) { runCatching { s.close() } }
+            } catch (e: Exception) {
+                if (!connected.get()) onFail(e.message ?: "connection failed")
+            } finally {
+                handler.removeCallbacks(watchdog)
+                runCatching { socket?.close() }
+            }
+        }.start()
+    }
+
+    /**
      * Sends [header] and then the file bytes over an L2CAP channel. The receiver answers with the byte offset
      * it already has (resume), and with a final 1 once the file is stored and verified.
      */
