@@ -101,3 +101,15 @@ Each phone now opens a Bluetooth LE L2CAP data channel (Android 10+) and shares 
 
 ## Refresh nearby users
 The Nearby tab has a refresh button (top right) and a loading circle. Refresh restarts the Bluetooth scan and the Wi-Fi search, clears the list and looks again. The circle also shows during the first search when nobody has been found yet.
+
+## Keyboard fix (v0.4.1)
+The activity now declares `windowSoftInputMode="adjustResize"`. Without it some phones (seen on a Pixel) also slide the whole window up when the keyboard opens, on top of the app lifting the message box, which pushed the chat header off the top of the screen and left the message box floating in the middle.
+
+## More games (v0.5.0)
+- **Pool** (8-ball for two): drag back from the white ball to aim and set power, lift to shoot. Pot your colour (host red, guest yellow) to keep shooting; pot the black last to win; scratching passes the turn.
+- **Rock Paper Scissors**: first to 3 rounds. Choices are hidden until both players have picked.
+- **Chess**: legal moves only, check, checkmate, stalemate (draw), castling, en passant and promotion to a queen. Tap a piece, then tap its destination. The host plays white; the guest sees the board from black's side.
+- Every game now has a small logo drawn in code (no image files), shown in the game list, the invitation and the game screen.
+
+## Bomberman (v0.5.1)
+Maze with solid walls and soft blocks. Move with the stick, drop bombs with the button (two at a time, 2.4 s fuse, blast 2 cells in a cross). Bombs set off other bombs. Last player standing wins; both caught at once is a draw.

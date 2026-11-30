@@ -20,6 +20,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -726,7 +728,7 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
             onDismissRequest = { showGames = false },
             title = { Text("Play a game with $name") },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     GameCatalog.all.forEach { g ->
                         Column(
                             Modifier.fillMaxWidth().clickable {
@@ -736,8 +738,13 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
                                 else GameManager.invite(peerId, name, g.id)
                             }.padding(vertical = 10.dp)
                         ) {
-                            Text(g.title, style = MaterialTheme.typography.titleMedium)
-                            Text(g.blurb, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                GameLogo(g.id, 40.dp)
+                                Column {
+                                    Text(g.title, style = MaterialTheme.typography.titleMedium)
+                                    Text(g.blurb, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
                         }
                     }
                     Text(

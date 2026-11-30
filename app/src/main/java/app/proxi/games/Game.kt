@@ -1,6 +1,7 @@
 package app.proxi.games
 
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.nativeCanvas
 import java.nio.ByteBuffer
 
 /** Tiny binary writer/reader for game packets. */
@@ -55,6 +56,13 @@ abstract class Game(val isHost: Boolean) {
     /** false: touch position controls the player; true: on-screen stick plus fire button. */
     open val stickControls: Boolean = false
 
+    /** The guest sees the world rotated 180 degrees (so their side is at the bottom). Board games draw flipped themselves. */
+    open val rotatesForGuest: Boolean = true
+
+    /** Games played with buttons (rock paper scissors) list them here; pressing one calls [choose]. */
+    open val choices: List<String> = emptyList()
+    open fun choose(index: Int) {}
+
     val local = Input()
     val remote = Input()
 
@@ -95,6 +103,16 @@ abstract class Game(val isHost: Boolean) {
     }
 }
 
+/** Draws centred text inside a game (used by the card and board games). */
+fun DrawScope.drawLabel(text: String, x: Float, y: Float, sizePx: Float, argb: Int) {
+    val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = argb
+        textSize = sizePx
+        textAlign = android.graphics.Paint.Align.CENTER
+    }
+    drawContext.canvas.nativeCanvas.drawText(text, x, y, p)
+}
+
 data class GameInfo(val id: String, val title: String, val blurb: String)
 
 object GameCatalog {
@@ -102,7 +120,11 @@ object GameCatalog {
         GameInfo("pong", "Pong", "Classic paddles and ball. First to 7."),
         GameInfo("hockey", "Air Hockey", "Slide your mallet, score in the other goal. First to 7."),
         GameInfo("space", "Space Battle", "Dogfight in space. Last ship flying wins."),
-        GameInfo("tank", "Tank Battle", "Duel in a walled arena. Three hits wins.")
+        GameInfo("tank", "Tank Battle", "Duel in a walled arena. Three hits wins."),
+        GameInfo("pool", "Pool", "8-ball for two: pot your colour, then the black."),
+        GameInfo("rps", "Rock Paper Scissors", "First to win 3 rounds."),
+        GameInfo("chess", "Chess", "Full rules: check, castling, en passant, promotion."),
+        GameInfo("bomber", "Bomberman", "Blow up the blocks, then your opponent.")
     )
 
     fun title(id: String): String = all.firstOrNull { it.id == id }?.title ?: "Game"
@@ -112,6 +134,10 @@ object GameCatalog {
         "hockey" -> AirHockey(isHost)
         "space" -> SpaceBattle(isHost)
         "tank" -> TankBattle(isHost)
+        "pool" -> Pool(isHost)
+        "rps" -> RockPaperScissors(isHost)
+        "chess" -> Chess(isHost)
+        "bomber" -> Bomberman(isHost)
         else -> null
     }
 }

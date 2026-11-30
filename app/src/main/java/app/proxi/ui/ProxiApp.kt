@@ -87,6 +87,7 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
     gameInvite?.let { inv ->
         AlertDialog(
             onDismissRequest = { },
+            icon = { GameLogo(inv.gameId, 44.dp) },
             title = { Text("${inv.peerName} invites you to play") },
             text = { Text(GameCatalog.title(inv.gameId)) },
             confirmButton = { TextButton(onClick = { GameManager.accept() }) { Text("Play") } },
