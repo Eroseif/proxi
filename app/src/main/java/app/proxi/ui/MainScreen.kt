@@ -1,7 +1,12 @@
 package app.proxi.ui
 
 import androidx.compose.foundation.clickable
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,6 +29,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.OutlinedTextField
@@ -76,6 +82,7 @@ fun MainScreen(
     onPrivacy: () -> Unit,
     onTranslation: () -> Unit,
     onAppearance: () -> Unit,
+    onHotspot: () -> Unit,
     onOpenGroup: (String) -> Unit,
     onCreateGroup: () -> Unit,
     onOpenChat: (String) -> Unit
@@ -108,7 +115,7 @@ fun MainScreen(
                 Tab.Nearby -> NearbyTab(onOpenChat)
                 Tab.Messages -> MessagesTab(onOpenChat)
                 Tab.Groups -> GroupsTab(onOpenGroup, onCreateGroup)
-                Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits, onNotifications, onPrivacy, onTranslation, onAppearance)
+                Tab.Settings -> SettingsTab(profile, onEditProfile, onDiagnostics, onCredits, onNotifications, onPrivacy, onTranslation, onAppearance, onHotspot)
             }
         }
     }
@@ -118,6 +125,7 @@ fun MainScreen(
 private fun NearbyTab(onOpenChat: (String) -> Unit) {
     val contacts by contactsState()
     var profileFor by remember { mutableStateOf<NearbyUser?>(null) }
+    val bluetoothLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
     val appPrefs by SettingsStore.flow(LocalContext.current).collectAsStateWithLifecycle(NotifPrefs())
     val users by NearbyManager.users.collectAsStateWithLifecycle()
     val btOn by NearbyManager.bluetoothOn.collectAsStateWithLifecycle()
@@ -155,11 +163,16 @@ private fun NearbyTab(onOpenChat: (String) -> Unit) {
             when {
                 !btOn && !wifi -> "Bluetooth and Wi-Fi are both off. Turn on either one to find people."
                 !scanning && !lanOn -> "Starting discovery..."
-                users.isEmpty() -> "Looking over ${listOfNotNull(if (btOn) "Bluetooth" else null, if (wifi) "Wi-Fi" else null).joinToString(" and ")}. No PROXI users found yet. PROXI must be running on the other phone. Wi-Fi finds people on the same network (a router, or a hotspot from one phone)."
+                users.isEmpty() -> "Looking over ${listOfNotNull(if (btOn) "Bluetooth" else null, if (wifi) "Wi-Fi" else null).joinToString(" and ")}. No PROXI users found yet. PROXI must be running on the other phone. No network at all? Use Settings, Wi-Fi hotspot mode, or just Bluetooth."
                 else -> "${users.size} nearby"
             },
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        if (!btOn) {
+            OutlinedButton(onClick = { runCatching { bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) } }) {
+                Text("Turn on Bluetooth")
+            }
+        }
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
@@ -212,7 +225,8 @@ private fun SettingsTab(
     onNotifications: () -> Unit,
     onPrivacy: () -> Unit,
     onTranslation: () -> Unit,
-    onAppearance: () -> Unit
+    onAppearance: () -> Unit,
+    onHotspot: () -> Unit
 ) {
     val context = LocalContext.current
     val version = remember(context) {
@@ -234,6 +248,13 @@ private fun SettingsTab(
             leadingContent = { Icon(Icons.Filled.Notifications, null) },
             headlineContent = { Text("Notifications") },
             supportingContent = { Text("Messages, sound, vibration and background mode") }
+        )
+        ListItem(
+            modifier = Modifier.clickable(onClick = onHotspot),
+            colors = transparent,
+            leadingContent = { Icon(Icons.Filled.Wifi, null) },
+            headlineContent = { Text("Wi-Fi hotspot mode") },
+            supportingContent = { Text("For places with no network: one phone makes a hotspot, the other joins") }
         )
         ListItem(
             modifier = Modifier.clickable(onClick = onAppearance),

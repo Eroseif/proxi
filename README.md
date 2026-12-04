@@ -113,3 +113,18 @@ The activity now declares `windowSoftInputMode="adjustResize"`. Without it some 
 
 ## Bomberman (v0.5.1)
 Maze with solid walls and soft blocks. Move with the stick, drop bombs with the button (two at a time, 2.4 s fuse, blast 2 cells in a cross). Bombs set off other bombs. Last player standing wins; both caught at once is a draw.
+
+## Finding people on Wi-Fi without multicast (v1.0.1)
+Many routers block mDNS (the announcement method) between phones, so phones on the same Wi-Fi did not see each other unless Bluetooth was on. PROXI now also asks every address on the local network directly (a fixed port, about 250 addresses, a few seconds) at start, on every refresh, and every 40 seconds. Wi-Fi sockets are also tied to the Wi-Fi network, so it works when the phone's default network is mobile data because the Wi-Fi has no internet. Bluetooth and Wi-Fi run side by side; either one alone is enough.
+
+## Hotspot mode (v1.0.2)
+Settings -> Wi-Fi hotspot mode. For places with no network at all: one phone starts a local-only hotspot from inside PROXI (name and password shown), the other phone joins it with that name and password (Android 10+; Android asks to confirm). No SIM, data or internet needed. The phone that hosts the hotspot now also finds the phone that joined (each phone that is asked "who are you?" asks back). The phone's normal Android hotspot works too.
+
+## Bluetooth prompt (v1.0.3)
+When the app starts (after the permissions screen) and Bluetooth is off, Android's "Turn on Bluetooth?" dialog is shown once per launch. If you decline, Wi-Fi discovery keeps working, and the Nearby tab shows a "Turn on Bluetooth" button.
+
+## Wi-Fi Direct (v1.1.0-beta)
+PROXI now finds other PROXI phones with Wi-Fi Direct service discovery and forms a direct Wi-Fi link when needed, with no router, hotspot or shared network. Android shows an invitation on the other phone. Wi-Fi Aware is not implemented yet. See docs/WIRELESS_ARCHITECTURE.md.
+
+## Wi-Fi Aware (v1.2.0-beta)
+Optional extra for phones that support it: discovery with no router and no invitation prompt, then a private data path for the normal encrypted transport. Tried before Wi-Fi Direct. Not yet verified on real phones.

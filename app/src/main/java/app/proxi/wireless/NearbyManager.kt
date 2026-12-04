@@ -75,6 +75,9 @@ object NearbyManager {
     private var dao: ChatDao? = null
     private var groupDao: GroupDao? = null
     private var lan: LanEngine? = null
+    private var direct: DirectEngine? = null
+    private var aware: AwareTransport? = null
+    private val lastDirectRequest = HashMap<String, Long>()
     private val lanPeers = ConcurrentHashMap<String, LanPeer>() // peerId -> peer on our Wi-Fi network
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val profiles = HashMap<String, Prof>()      // discovery token -> verified profile
@@ -104,6 +107,8 @@ object NearbyManager {
     val log = MutableStateFlow<List<String>>(emptyList())
     val running = MutableStateFlow(false)
     val lanRunning = MutableStateFlow(false)
+    val directOn = MutableStateFlow(false)
+    val awareOn = MutableStateFlow(false)
     /** True for a few seconds after the user pressed refresh on the Nearby tab. */
     val refreshing = MutableStateFlow(false)
     val wifiOn = MutableStateFlow(false)
@@ -129,6 +134,8 @@ object NearbyManager {
                 if (engine?.visible == it.invisible) {
                     engine?.applyVisibility(!it.invisible)
                     lan?.applyVisibility(!it.invisible)
+                    direct?.applyVisibility(!it.invisible)
+                    aware?.applyVisibility(!it.invisible)
                     if (running.value) {
                         blePeers.value = emptyList()
                         users.value = emptyList()
@@ -145,6 +152,16 @@ object NearbyManager {
         }
         lan = LanEngine(c, { addLog(it) }) { syncLan() }
         lan?.streamHandler = { input, output -> handleStream(input, output) }
+        lan?.profileProvider = {
+            val payload = engine?.profilePayload ?: ""
+            if (engine?.visible == false || payload.isEmpty()) "" else payload + "0"
+        }
+        direct = DirectEngine(c, { addLog(it) }) { onDirectChanged() }
+        aware = AwareTransport(c, { addLog(it) }, { onDirectChanged() }) { peerId, host, port, network ->
+            lan?.linkNetworks?.add(network)
+            lan?.probeAt(host, port)
+            addLog("Wi-Fi Aware: checking who is at the end of the link")
+        }
         registerWifiWatcher(c)
         engine?.progressProvider = { "$incomingId:$incomingReceived" }
         engine?.streamHandler = { input, output -> handleStream(input, output) }
@@ -187,6 +204,8 @@ object NearbyManager {
             engine?.profilePayload = i.id + "\n" + name + "\n" + (if (showAge && age != null) age.toString() else "") +
                 "\n" + Base64.encodeToString(i.pub, Base64.NO_WRAP) + "\n" + hash + "\n"
             lan?.publish(i.id, name, if (showAge) age else null, Base64.encodeToString(i.pub, Base64.NO_WRAP), hash)
+            direct?.publish(i.id, name)
+            aware?.publish(i.id, name)
             pump()
         }
     }
@@ -213,8 +232,11 @@ object NearbyManager {
         if (!DiagnosticsPermissions.allGranted(c)) return false
         ensureProfile(c)
         val wifiOk = startLan()
+        val directOk = startDirect()
+        aware?.localPort = lan?.port ?: 0
+        awareOn.value = aware?.start() == true
         val bleOk = startEngine()
-        return bleOk || wifiOk
+        return bleOk || wifiOk || directOk
     }
 
     /** Look again for people nearby, over Bluetooth and over Wi-Fi. */
@@ -233,10 +255,69 @@ object NearbyManager {
         } else {
             startLan()
         }
+        direct?.refresh()
         scope.launch {
             kotlinx.coroutines.delay(7_000) // also keeps within Android's limit on how often a scan may restart
             refreshing.value = false
         }
+    }
+
+    /** Hotspot mode joined or left a network: look again on it. */
+    fun wifiNetworkChanged(network: Network?) {
+        lan?.extraNetwork = network
+        lan?.refresh()
+    }
+
+    private fun startDirect(): Boolean {
+        val ok = direct?.start() == true
+        directOn.value = ok
+        return ok
+    }
+
+    /** Wi-Fi Direct found someone, or its link opened or closed. */
+    private fun onDirectChanged() {
+        scope.launch {
+            val d = direct
+            withContext(Dispatchers.IO) {
+                // A phone seen only over Wi-Fi Direct still gets a contact entry, so a chat can be opened and messages queued.
+                d?.peers?.values?.forEach { p ->
+                    if (dao?.contact(p.peerId) == null) {
+                        dao?.upsertContact(ContactEntity(p.peerId, p.name, null, System.currentTimeMillis(), null))
+                    }
+                }
+                aware?.peers?.values?.forEach { p ->
+                    if (dao?.contact(p.peerId) == null) {
+                        dao?.upsertContact(ContactEntity(p.peerId, p.name, null, System.currentTimeMillis(), null))
+                    }
+                }
+            }
+            rebuildUsers()
+            if (d?.connected == true) {
+                // The link has an address a moment after it forms: look for the other phone on it a few times.
+                for (wait in listOf(1_000L, 2_000L, 3_000L, 4_000L)) {
+                    kotlinx.coroutines.delay(wait)
+                    lan?.scan()
+                }
+            }
+            pump()
+        }
+    }
+
+    /** Something is waiting for [peerId] and we cannot reach them yet, but we saw them over Wi-Fi Direct: connect. */
+    private fun requestDirect(peerId: String) {
+        val d = direct ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (now - (lastDirectRequest[peerId] ?: 0L) < 30_000) return
+        if (aware?.peerFor(peerId) == null && d.peerFor(peerId) == null) return
+        lastDirectRequest[peerId] = now
+        if (aware?.peerFor(peerId) != null) {
+            aware?.localPort = lan?.port ?: 0
+            aware?.connect(peerId) // Wi-Fi Aware needs no invitation, so it goes first
+            return
+        }
+        val peer = d.peerFor(peerId) ?: return
+        addLog("Wi-Fi Direct: connecting to ${peer.name}")
+        d.connect(peer, myId < peerId)
     }
 
     private fun startLan(): Boolean {
@@ -256,6 +337,10 @@ object NearbyManager {
         engine?.stop()
         lan?.stop()
         lanRunning.value = false
+        direct?.stop()
+        directOn.value = false
+        aware?.stop()
+        awareOn.value = false
         lanPeers.clear()
         clearBle()
     }
@@ -376,6 +461,26 @@ object NearbyManager {
                 )
             )
         }
+        direct?.peers?.values?.forEach { dp ->
+            val id = dp.peerId
+            if (id in withProfile || lanPeers.containsKey(id) || id in blockedIds) return@forEach
+            out.add(
+                NearbyUser(
+                    token = "p2p-$id", peerId = id, name = dp.name, age = null, rssi = -65,
+                    status = "Tap to chat; Wi-Fi Direct links when needed", favourite = id in favouriteIds, signal = "Wi-Fi Direct"
+                )
+            )
+        }
+        aware?.peers?.values?.forEach { ap ->
+            val id = ap.peerId
+            if (id in withProfile || lanPeers.containsKey(id) || id in blockedIds || out.any { it.peerId == id }) return@forEach
+            out.add(
+                NearbyUser(
+                    token = "aware-$id", peerId = id, name = ap.name, age = null, rssi = -60,
+                    status = "Tap to chat; a Wi-Fi Aware link opens when needed", favourite = id in favouriteIds, signal = "Wi-Fi Aware"
+                )
+            )
+        }
         users.value = out.sortedWith(compareByDescending<NearbyUser> { it.favourite }.thenByDescending { it.rssi })
     }
 
@@ -399,14 +504,18 @@ object NearbyManager {
     /** Why a live game cannot start with [peerId] right now, or null if a fast link (Wi-Fi or fast Bluetooth) is available. */
     fun fastLinkProblem(peerId: String): String? = when {
         lanPeers.containsKey(peerId) -> null
-        peerFor(peerId) == null -> "That person must be nearby (Bluetooth) or on the same Wi-Fi network right now."
-        psmFor(peerId) <= 0 ->
-            "These phones can only use the slow Bluetooth link. Put both phones on the same Wi-Fi network, or turn on the hotspot on one phone and join it with the other, then try again."
-        else -> null
+        peerFor(peerId) != null && psmFor(peerId) > 0 -> null
+        aware?.peerFor(peerId) != null || direct?.peerFor(peerId) != null -> {
+            requestDirect(peerId)
+            "Setting up a direct Wi-Fi link. If the other phone shows a connection request, accept it, wait a few seconds, then start the game again."
+        }
+        peerFor(peerId) == null -> "That person must be nearby right now."
+        else -> "These phones only have the slow Bluetooth link right now and Wi-Fi Direct did not find the other phone. Check that Wi-Fi is switched on for both, or use Settings, Wi-Fi hotspot mode."
     }
 
     /** Sends one encrypted frame over Wi-Fi if possible, otherwise Bluetooth. */
     private fun deliverFrame(t: Target, frame: ByteArray, done: (Boolean) -> Unit) {
+        direct?.touch()
         val l = t.lan
         val b = t.ble
         if (l != null) {
@@ -469,6 +578,8 @@ object NearbyManager {
             val pending = if (d == null) emptyList() else withContext(Dispatchers.IO) { d.pendingOutgoing() }
             val gd = groupDao
             val boxes = if (gd == null) emptyList() else withContext(Dispatchers.IO) { gd.outbox() }
+            pending.map { it.peerId }.distinct().forEach { if (targetFor(it) == null) requestDirect(it) }
+            boxes.map { it.recipientId }.distinct().forEach { if (targetFor(it) == null) requestDirect(it) }
             val job = pending.firstNotNullOfOrNull { m ->
                 val peer = targetFor(m.peerId)
                 if (peer != null && m.peerId !in blockedIds && now - (lastSend[m.id] ?: 0L) > 8_000) m to peer else null
@@ -971,8 +1082,16 @@ object NearbyManager {
         val me = ident ?: return
         val din = DataInputStream(input)
         val dout = DataOutputStream(output)
+        direct?.touch()
         try {
             val n = din.readInt()
+            if (n == 0) {
+                // "Who are you?": another PROXI phone is looking for us on this network (unless we are invisible).
+                val payload = engine?.profilePayload ?: ""
+                dout.writeUTF(if (engine?.visible == false || payload.isEmpty()) "" else payload + "0")
+                dout.flush()
+                return
+            }
             if (n !in 1..4096) return
             val hdr = ByteArray(n)
             din.readFully(hdr)

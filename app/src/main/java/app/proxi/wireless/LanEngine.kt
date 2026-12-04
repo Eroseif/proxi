@@ -1,6 +1,14 @@
 package app.proxi.wireless
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import java.io.PushbackInputStream
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
@@ -42,11 +50,22 @@ class LanEngine(
 
     companion object {
         const val SERVICE_TYPE = "_proxi._tcp."
+        /** Fixed port so phones can also be found by probing the network directly (see [scan]). */
+        const val PORT = 47321
     }
 
     val found = ConcurrentHashMap<String, Found>()
     @Volatile var streamHandler: ((InputStream, OutputStream) -> Unit)? = null
     @Volatile var myId: String = ""
+    /** Our profile as shown to a phone that asks "who are you?" (empty = stay hidden). */
+    @Volatile var profileProvider: () -> String = { "" }
+    /** A network joined from inside the app (hotspot mode); sockets to its addresses are bound to it. */
+    @Volatile var extraNetwork: Network? = null
+    /** Wi-Fi Aware data paths: sockets to their addresses must be bound to their own network. */
+    val linkNetworks = ConcurrentHashMap.newKeySet<Network>()
+    /** Our TCP server port (offered to other phones on direct links). */
+    val port: Int get() = server?.localPort ?: 0
+    private val lastProbeBack = ConcurrentHashMap<String, Long>()
     var isRunning = false
         private set
 
@@ -60,17 +79,26 @@ class LanEngine(
     private var resolving = false
     private var visible = true
     private var advert: Map<String, String>? = null
+    private val scanning = AtomicBoolean(false)
+    private val scanLoop = object : Runnable {
+        override fun run() {
+            if (!isRunning) return
+            scan()
+            handler.postDelayed(this, 40_000)
+        }
+    }
 
     fun start(): Boolean {
         if (isRunning) return true
         val manager = nsd ?: run { log("Wi-Fi: network discovery is not available on this phone"); return false }
         return try {
             isRunning = true // the accept loop below checks this flag
-            server = ServerSocket(0).also { acceptLoop(it) }
+            server = bindServer().also { acceptLoop(it) }
             lock = context.applicationContext.getSystemService(WifiManager::class.java)
                 ?.createMulticastLock("proxi-mdns")?.apply { setReferenceCounted(false); acquire() }
             startDiscovery(manager)
             register(manager)
+            handler.postDelayed(scanLoop, 3_000)
             log("Wi-Fi: listening on port ${server?.localPort}")
             true
         } catch (e: Exception) {
@@ -83,6 +111,7 @@ class LanEngine(
     fun stop() {
         if (!isRunning) return
         isRunning = false
+        handler.removeCallbacks(scanLoop)
         val manager = nsd
         if (manager != null) {
             registration?.let { runCatching { manager.unregisterService(it) } }
@@ -113,6 +142,7 @@ class LanEngine(
             if (isRunning) {
                 startDiscovery(manager)
                 register(manager)
+                scan()
             }
         }, 800)
     }
@@ -244,7 +274,25 @@ class LanEngine(
                         try {
                             s.soTimeout = 20_000
                             s.tcpNoDelay = true
-                            streamHandler?.invoke(s.getInputStream(), s.getOutputStream())
+                            val pb = PushbackInputStream(s.getInputStream(), 4)
+                            val first = ByteArray(4)
+                            var got = 0
+                            while (got < 4) {
+                                val r = pb.read(first, got, 4 - got)
+                                if (r < 0) break
+                                got += r
+                            }
+                            if (got == 4 && first.all { it == 0.toByte() }) {
+                                // "Who are you?" from another PROXI phone: answer, then look at them too, so the
+                                // phone that hosts a hotspot also learns about the phone that joined it.
+                                val out = DataOutputStream(s.getOutputStream())
+                                out.writeUTF(profileProvider())
+                                out.flush()
+                                probeBack(s.inetAddress)
+                            } else {
+                                if (got > 0) pb.unread(first, 0, got)
+                                streamHandler?.invoke(pb, s.getOutputStream())
+                            }
                         } catch (e: Exception) {
                             // connection ended
                         } finally {
@@ -259,12 +307,167 @@ class LanEngine(
     }
 
     // ---------- sending ----------
-    private fun open(host: InetAddress, port: Int): Socket =
-        Socket().apply {
-            tcpNoDelay = true
-            connect(InetSocketAddress(host, port), 4_000)
-            soTimeout = 15_000
+    private fun open(host: InetAddress, port: Int, connectMs: Int = 4_000): Socket {
+        val s = Socket()
+        s.tcpNoDelay = true
+        bindToNetwork(s, host)
+        s.connect(InetSocketAddress(host, port), connectMs)
+        s.soTimeout = 15_000
+        return s
+    }
+
+    /**
+     * If the phone's default network is mobile data (for example because this Wi-Fi has no internet), a plain
+     * socket to a Wi-Fi address would leave through the wrong network. Bind it to the network that owns the address.
+     */
+    @Suppress("DEPRECATION")
+    private fun bindToNetwork(s: Socket, host: InetAddress) {
+        try {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+            extraNetwork?.let { n ->
+                val lp = cm.getLinkProperties(n)
+                if (lp != null && lp.linkAddresses.any { sameSubnet(it.address, it.prefixLength, host) }) {
+                    n.bindSocket(s)
+                    return
+                }
+            }
+            for (n in linkNetworks) {
+                val lp = cm.getLinkProperties(n) ?: continue
+                if (lp.linkAddresses.any { sameSubnet(it.address, it.prefixLength, host) }) {
+                    n.bindSocket(s)
+                    return
+                }
+            }
+            for (n in cm.allNetworks) {
+                val lp = cm.getLinkProperties(n) ?: continue
+                if (lp.linkAddresses.any { sameSubnet(it.address, it.prefixLength, host) }) {
+                    n.bindSocket(s)
+                    return
+                }
+            }
+        } catch (e: Exception) {
+            // fall back to the default network
         }
+    }
+
+    private fun sameSubnet(local: InetAddress, prefix: Int, other: InetAddress): Boolean {
+        val a = local.address
+        val b = other.address
+        if (a.size != b.size) return false
+        var bits = prefix
+        for (i in a.indices) {
+            if (bits <= 0) return true
+            val mask = if (bits >= 8) 0xFF else (0xFF shl (8 - bits)) and 0xFF
+            if ((a[i].toInt() and mask) != (b[i].toInt() and mask)) return false
+            bits -= 8
+        }
+        return true
+    }
+
+    private fun probeBack(address: InetAddress?) {
+        if (address == null) return
+        val key = address.hostAddress ?: return
+        val now = System.currentTimeMillis()
+        if (now - (lastProbeBack[key] ?: 0L) < 20_000) return
+        lastProbeBack[key] = now
+        Thread {
+            try { probe(address, HashSet()) } catch (e: Exception) { /* not a PROXI phone */ }
+        }.start()
+    }
+
+    private fun bindServer(): ServerSocket {
+        for (p in PORT..PORT + 9) {
+            try { return ServerSocket(p) } catch (e: IOException) { /* in use, try the next */ }
+        }
+        return ServerSocket(0)
+    }
+
+    // ---------- finding people without multicast ----------
+    // Many routers block mDNS between phones. Probing the local network directly still works there.
+
+    /** The IPv4 addresses on our own Wi-Fi / hotspot networks that could hold another PROXI phone (a /24 around each of our addresses). */
+    private fun candidateHosts(): List<InetAddress> {
+        val out = ArrayList<InetAddress>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return out
+            for (nif in ifaces) {
+                val name = nif.name.lowercase()
+                if (!nif.isUp || nif.isLoopback || name.startsWith("rmnet") || name.startsWith("ccmni") ||
+                    name.startsWith("v4-") || name.startsWith("tun") || name.startsWith("dummy")
+                ) continue
+                for (ia in nif.interfaceAddresses) {
+                    val addr = ia.address as? Inet4Address ?: continue
+                    if (!addr.isSiteLocalAddress) continue
+                    val b = addr.address
+                    for (last in 1..254) {
+                        if (last == (b[3].toInt() and 0xFF)) continue
+                        out.add(InetAddress.getByAddress(byteArrayOf(b[0], b[1], b[2], last.toByte())))
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            log("Wi-Fi: could not list networks (${e.message})")
+        }
+        return out
+    }
+
+    /** Asks one known address (for example the far end of a Wi-Fi Aware link) who it is. */
+    fun probeAt(host: InetAddress, port: Int) {
+        Thread {
+            try { probe(host, HashSet(), port, 3_000) } catch (e: Exception) { log("Wi-Fi: no answer from the linked phone (${e.message})") }
+        }.start()
+    }
+
+    /** Looks for PROXI phones on the same network by asking every address on it (a few seconds). */
+    fun scan() {
+        if (!isRunning || !scanning.compareAndSet(false, true)) return
+        Thread {
+            val seen = ConcurrentHashMap.newKeySet<String>()
+            try {
+                val hosts = candidateHosts()
+                if (hosts.isEmpty()) return@Thread
+                log("Wi-Fi: checking ${hosts.size} addresses on this network")
+                val pool = Executors.newFixedThreadPool(32)
+                val latch = CountDownLatch(hosts.size)
+                hosts.forEach { h ->
+                    pool.execute {
+                        try { probe(h, seen) } catch (e: Exception) { /* nobody there */ } finally { latch.countDown() }
+                    }
+                }
+                latch.await(15, TimeUnit.SECONDS)
+                pool.shutdownNow()
+                var changed = false
+                found.keys.filter { it.startsWith("scan-") && it !in seen }.forEach { found.remove(it); changed = true }
+                if (changed) onChanged()
+            } finally {
+                scanning.set(false)
+            }
+        }.start()
+    }
+
+    private fun probe(host: InetAddress, seen: MutableSet<String>, port: Int = PORT, connectMs: Int = 400) {
+        open(host, port, connectMs).use { s ->
+            s.soTimeout = 2_500
+            val out = DataOutputStream(s.getOutputStream())
+            out.writeInt(0) // 0 = "who are you?"
+            out.flush()
+            val text = DataInputStream(s.getInputStream()).readUTF()
+            val p = text.split("\n")
+            if (p.size < 4) return
+            val pub = Base64.decode(p[3], Base64.NO_WRAP)
+            if (pub.size != 65 || Crypto.idOf(pub) != p[0] || p[0] == myId) return
+            val key = (if (port == PORT) "scan-" else "link-") + p[0]
+            seen.add(key)
+            val isNew = !found.containsKey(key)
+            found[key] = Found(
+                key, p[0], p[1].take(30), p[2].toIntOrNull(), pub, p.getOrNull(4) ?: "", p[3], host, port
+            )
+            if (isNew) {
+                log("Wi-Fi: found ${p[1]} by checking the network")
+                onChanged()
+            }
+        }
+    }
 
     /** One encrypted frame; [done] gets true only when the other phone confirmed it stored it. */
     fun sendFrame(host: InetAddress, port: Int, frame: ByteArray, done: (Boolean) -> Unit) {

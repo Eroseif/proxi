@@ -1,6 +1,8 @@
 package app.proxi.ui
 
 import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.Intent
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -19,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -108,11 +111,25 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) { if (!backgroundOn) NearbyManager.stop() }
 
     // Ask for the notification permission once (Android 13+); the app works without it.
-    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    // At start, if Bluetooth is off, ask the user to switch it on (once per launch; Wi-Fi still works if they refuse).
+    var askedBluetooth by rememberSaveable { mutableStateOf(false) }
+    val bluetoothLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
+    val askBluetooth: () -> Unit = {
+        if (!askedBluetooth) {
+            askedBluetooth = true
+            val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter
+            if (adapter != null && !adapter.isEnabled) {
+                runCatching { bluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
+            }
+        }
+    }
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { askBluetooth() }
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= 33 && !SettingsStore.permissionAsked(context)) {
             SettingsStore.setPermissionAsked(context)
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            askBluetooth()
         }
     }
     // Notification tap -> open that chat.
@@ -135,6 +152,7 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
                 onPrivacy = { nav.navigate("privacy") },
                 onTranslation = { nav.navigate("translation") },
                 onAppearance = { nav.navigate("appearance") },
+                onHotspot = { nav.navigate("hotspot") },
                 onOpenGroup = { id -> nav.navigate("group/$id") },
                 onCreateGroup = { nav.navigate("createGroup") },
                 onOpenChat = { id -> nav.navigate("chat/$id") }
@@ -158,6 +176,7 @@ private fun ReadyNav(profile: ProfileEntity, vm: MainViewModel) {
         composable("privacy") { PrivacyScreen(onBack = { nav.popBackStack() }) }
         composable("translation") { TranslationSettingsScreen(onBack = { nav.popBackStack() }) }
         composable("appearance") { AppearanceScreen(onBack = { nav.popBackStack() }) }
+        composable("hotspot") { HotspotScreen(onBack = { nav.popBackStack() }) }
         composable("game") { GameScreen(onClose = { nav.popBackStack() }) }
         composable("createGroup") {
             CreateGroupScreen(
