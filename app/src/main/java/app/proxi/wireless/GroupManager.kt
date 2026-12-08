@@ -177,6 +177,7 @@ object GroupManager {
     suspend fun forgetGroup(groupId: String) {
         val g = gd().group(groupId) ?: return
         if (g.status == ACTIVE) return
+        chat().filesForPeer(groupId).forEach { runCatching { File(it).delete() } }
         chat().deleteConversation(groupId)
         gd().clearMembers(groupId)
         gd().deleteGroup(groupId)
@@ -224,6 +225,13 @@ object GroupManager {
 
     /** Messages still waiting for someone who is no longer a member no longer count towards "delivered to all". */
     private suspend fun dropQueuedFor(groupId: String, recipientId: String) {
+        val context = NearbyManager.context
+        chat().carriersFor(groupId, recipientId).forEach { c ->
+            if (context != null) runCatching { File(File(context.filesDir, "outbox"), "${c.id}.enc").delete() }
+            chat().dropRecipient(c.text)
+            chat().markAllDelivered(c.text)
+            chat().deleteMessage(c.id)
+        }
         gd().outboxFor(groupId, recipientId).forEach { o ->
             gd().deleteOutbox(o.id)
             chat().dropRecipient(o.messageId)
@@ -249,6 +257,43 @@ object GroupManager {
         )
         others.forEach {
             gd().addOutbox(GroupOutboxEntity(messageId = msgId, groupId = groupId, recipientId = it.peerId, plaintext = "G\n$groupId\n$msgId\n$ts\n$t"))
+        }
+        gd().touch(groupId, ts)
+        NearbyManager.pump()
+    }
+
+    /**
+     * Sends a picture (kind 1) or voice message (kind 2) to the whole group. The file is encrypted once; every other
+     * member gets their own hidden copy to deliver, sealed to their key, so each one is delivered when that member
+     * is reachable and counted in "Delivered to X of Y".
+     */
+    suspend fun sendMedia(groupId: String, kind: Int, plain: ByteArray, plainFile: File, durationMs: Int) {
+        val context = NearbyManager.context ?: return
+        val g = gd().group(groupId) ?: return
+        if (g.status != ACTIVE) return
+        val others = gd().members(groupId).filter { it.joined && it.peerId != myId }
+        val msgId = UUID.randomUUID().toString()
+        val ts = System.currentTimeMillis()
+        val (blob, key) = Crypto.encryptFile(plain)
+        val sha = MessageDigest.getInstance("SHA-256").digest(blob).joinToString("") { "%02x".format(it) }
+        val keyB64 = b64(key)
+        chat().insertMessage(
+            MessageEntity(
+                msgId, groupId, true, "", ts, if (others.isEmpty()) 2 else 0, true,
+                kind = kind, filePath = plainFile.absolutePath, sizeBytes = blob.size, progress = 0, durationMs = durationMs,
+                sha256 = sha, fileKey = keyB64, rcptTotal = others.size
+            )
+        )
+        val dir = File(context.filesDir, "outbox").apply { mkdirs() }
+        others.forEach { m ->
+            val carrierId = UUID.randomUUID().toString()
+            File(dir, "$carrierId.enc").writeBytes(blob)
+            chat().insertMessage(
+                MessageEntity(
+                    carrierId, m.peerId, true, msgId, ts, 0, true,
+                    kind = kind + 10, sizeBytes = blob.size, durationMs = durationMs, sha256 = sha, fileKey = keyB64, senderId = groupId
+                )
+            )
         }
         gd().touch(groupId, ts)
         NearbyManager.pump()

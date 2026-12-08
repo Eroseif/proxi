@@ -77,8 +77,8 @@ class DirectEngine(
                     disconnect()
                 }
                 if (!connected) {
-                    mgr.discoverPeers(ch, action("peer search"))
-                    mgr.discoverServices(ch, action("service search"))
+                    runCatching { mgr.discoverPeers(ch, action("peer search")) }
+                    runCatching { mgr.discoverServices(ch, action("service search")) }
                 }
             }
             handler.postDelayed(this, 25_000)
@@ -206,8 +206,8 @@ class DirectEngine(
         val ch = channel ?: return
         if (!isRunning || connected) return
         peers.clear()
-        mgr.discoverPeers(ch, action("peer search"))
-        mgr.discoverServices(ch, action("service search"))
+        runCatching { mgr.discoverPeers(ch, action("peer search")) }
+        runCatching { mgr.discoverServices(ch, action("service search")) }
         onChanged()
     }
 

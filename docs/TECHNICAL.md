@@ -54,7 +54,7 @@ Discovery runs while the app is open. Background mode (default on) starts a fore
 
 ## 9. Known gaps against the original specification
 - Wi-Fi Direct and Wi-Fi Aware are implemented but not yet verified on real phones.
-- Group pictures, group voice messages and group profile pictures; groups discoverable by people who were not invited.
+- Group profile pictures and group pictures set by the administrator; groups discoverable by people who were not invited.
 - Group read receipts; forwarding of group messages through other members.
 - Message text limit of about 200 bytes per message (pictures and voice are not limited this way).
 - Background discovery quality depends on the phone maker.

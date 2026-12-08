@@ -154,7 +154,7 @@ class WifiDirectEngine(
 
     private fun startServer() {
         if (serverSocket != null) return
-        Thread {
+        safeThread {
             try {
                 val ss = ServerSocket(PORT)
                 serverSocket = ss
@@ -180,7 +180,7 @@ class WifiDirectEngine(
     }
 
     private fun sendToOwner(host: String) {
-        Thread {
+        safeThread {
             repeat(8) { attempt ->
                 try {
                     Socket().use { s ->
@@ -191,7 +191,7 @@ class WifiDirectEngine(
                         val ack = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8)).readLine()
                         log("Wi-Fi Direct: round trip OK, reply \"$ack\"")
                     }
-                    return@Thread
+                    return@safeThread
                 } catch (e: Exception) {
                     log("Wi-Fi Direct: send attempt ${attempt + 1} failed (${e.message})")
                     Thread.sleep(1_000)

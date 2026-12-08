@@ -202,6 +202,10 @@ interface ChatDao {
     @Query("SELECT * FROM messages WHERE peerId = :groupId AND kind = 0 ORDER BY timestamp DESC LIMIT :n")
     suspend fun lastTexts(groupId: String, n: Int): List<MessageEntity>
 
+    /** Hidden per-member copies of a group picture or voice message still waiting to be delivered. */
+    @Query("SELECT * FROM messages WHERE kind >= 11 AND peerId = :recipientId AND senderId = :groupId")
+    suspend fun carriersFor(groupId: String, recipientId: String): List<MessageEntity>
+
     @Query("SELECT id FROM messages WHERE peerId = :peerId AND fromMe = 0 AND read = 0 AND kind < 3")
     suspend fun unreadIds(peerId: String): List<String>
 

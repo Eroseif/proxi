@@ -34,7 +34,8 @@ fun CreditsScreen(onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Image(painterResource(R.drawable.proxi_logo_white), contentDescription = "PROXI logo", modifier = Modifier.size(140.dp))
+            Image(painterResource(R.drawable.proxi_logo_white),
+        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(androidx.compose.material3.MaterialTheme.colorScheme.onBackground), contentDescription = "PROXI logo", modifier = Modifier.size(140.dp))
             Text("PROXI", style = MaterialTheme.typography.headlineMedium)
             Text("App developed by", color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text("Sif-eddine Bouziane", style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)

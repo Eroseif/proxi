@@ -1,6 +1,27 @@
 package app.proxi.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.SystemClock
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.runtime.produceState
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.UUID
 import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -165,11 +186,50 @@ class GroupViewModel(app: Application) : AndroidViewModel(app) {
     fun makeAdmin(peerId: String) = run { GroupManager.transferAdmin(it, peerId) }
     fun markRead() = run { db.chatDao().markRead(it) }
 
-    /** Deletes the history on this phone only; membership is not touched. */
-    fun deleteHistory() = run { db.chatDao().deleteConversation(it) }
+    /** Deletes the history (and its saved pictures and voice files) on this phone only; membership is not touched. */
+    fun deleteHistory() = run { gid ->
+        val chat = db.chatDao()
+        chat.filesForPeer(gid).forEach { runCatching { File(it).delete() } }
+        chat.deleteConversation(gid)
+    }
 
     fun deleteMessage(m: MessageEntity) {
-        viewModelScope.launch(Dispatchers.IO) { db.chatDao().deleteMessage(m.id) }
+        viewModelScope.launch(Dispatchers.IO) {
+            m.filePath?.let { runCatching { File(it).delete() } }
+            db.chatDao().deleteMessage(m.id)
+        }
+    }
+
+    val error = MutableStateFlow<String?>(null)
+
+    /** Resizes and compresses a picture, then sends it to every member (each gets their own encrypted copy). */
+    fun sendImage(uri: Uri) = run { gid ->
+        val context = getApplication<Application>()
+        try {
+            val bmp = ImageUtil.decode(context, uri, 1024)
+            var quality = 80
+            var data = ByteArray(0)
+            do {
+                val out = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                data = out.toByteArray()
+                quality -= 10
+            } while (data.size > 600_000 && quality >= 30)
+            val dir = File(context.filesDir, "media").apply { mkdirs() }
+            val file = File(dir, "${UUID.randomUUID()}.jpg")
+            file.writeBytes(data)
+            GroupManager.sendMedia(gid, 1, data, file, 0)
+        } catch (e: Exception) {
+            error.value = "Could not read that picture"
+        }
+    }
+
+    fun sendVoice(file: File, durationMs: Int) = run { gid ->
+        try {
+            GroupManager.sendMedia(gid, 2, file.readBytes(), file, durationMs)
+        } catch (e: Exception) {
+            error.value = "Could not send the voice message"
+        }
     }
 
     fun translate(m: MessageEntity) {
@@ -404,6 +464,61 @@ private fun GroupChatView(g: GroupEntity, vm: GroupViewModel, onBack: () -> Unit
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
     val tooLong = input.toByteArray(Charsets.UTF_8).size > MAX_GROUP_TEXT_BYTES
+
+    var previewUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    var viewing by remember { mutableStateOf<MessageEntity?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> if (uri != null) previewUri = uri }
+    val recorder = remember { VoiceRecorder(context) }
+    var recording by remember { mutableStateOf(false) }
+    var willCancel by remember { mutableStateOf(false) }
+    var elapsedMs by remember { mutableStateOf(0) }
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) Toast.makeText(context, "Microphone permission is needed for voice messages", Toast.LENGTH_SHORT).show()
+    }
+    val finishRecording: (Boolean) -> Unit = { send ->
+        if (recording) {
+            recording = false
+            willCancel = false
+            if (send) {
+                val result = recorder.stop()
+                if (result != null) vm.sendVoice(result.first, result.second)
+                else Toast.makeText(context, "Hold the button longer to record", Toast.LENGTH_SHORT).show()
+            } else {
+                recorder.cancel()
+            }
+        }
+    }
+    val startRecording: () -> Boolean = {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            micLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            false
+        } else if (recorder.start(UUID.randomUUID().toString()) { finishRecording(true) }) {
+            VoicePlayer.stop()
+            recording = true
+            elapsedMs = 0
+            true
+        } else {
+            Toast.makeText(context, "Could not start recording", Toast.LENGTH_SHORT).show()
+            false
+        }
+    }
+    LaunchedEffect(recording) {
+        if (recording) {
+            val t0 = SystemClock.elapsedRealtime()
+            while (true) {
+                elapsedMs = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtMost(MAX_VOICE_MS)
+                delay(100)
+            }
+        }
+    }
+    DisposableEffect(Unit) { onDispose { recorder.cancel(); VoicePlayer.stop() } }
+    val vmError by vm.error.collectAsStateWithLifecycle()
+    LaunchedEffect(vmError) {
+        vmError?.let {
+            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+            vm.error.value = null
+        }
+    }
     val active = g.status == GroupManager.ACTIVE
     val wallpaper = rememberWallpaperModifier()
     val contacts by contactsState()
@@ -442,22 +557,100 @@ private fun GroupChatView(g: GroupEntity, vm: GroupViewModel, onBack: () -> Unit
                     onAvatar = { profileFor = m.senderId },
                     onCopy = { clipboard.setText(AnnotatedString(m.text)) },
                     onTranslate = { vm.translate(m) },
-                    onDelete = { vm.deleteMessage(m) }
+                    onDelete = { vm.deleteMessage(m) },
+                    onOpenImage = { viewing = m }
                 )
             }
         }
         profileFor?.let { id -> ProfileDialog(contacts.firstOrNull { it.peerId == id }, members.firstOrNull { it.peerId == id }?.name ?: "Member") { profileFor = null } }
+        previewUri?.let { uri ->
+            val bmp by produceState<Bitmap?>(null, uri) {
+                value = withContext(Dispatchers.IO) { runCatching { ImageUtil.decode(context, uri, 800) }.getOrNull() }
+            }
+            AlertDialog(
+                onDismissRequest = { previewUri = null },
+                title = { Text("Send this picture to the group?") },
+                text = {
+                    val b = bmp
+                    if (b != null) {
+                        Image(
+                            b.asImageBitmap(), null,
+                            Modifier.fillMaxWidth().heightIn(max = 320.dp).clip(RoundedCornerShape(12.dp)),
+                            contentScale = ContentScale.Fit
+                        )
+                    } else {
+                        Text("Loading preview...")
+                    }
+                },
+                confirmButton = { TextButton(onClick = { vm.sendImage(uri); previewUri = null }) { Text("Send") } },
+                dismissButton = { TextButton(onClick = { previewUri = null }) { Text("Cancel") } }
+            )
+        }
+        viewing?.let { m ->
+            Dialog(onDismissRequest = { viewing = null }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+                Column(Modifier.fillMaxSize().background(Color.Black).systemBarsPadding()) {
+                    Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { viewing = null }) { Text("Close") }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = {
+                            val ok = m.filePath?.let { saveToGallery(context, it) } == true
+                            Toast.makeText(context, if (ok) "Saved to Pictures/PROXI" else "Could not save", Toast.LENGTH_SHORT).show()
+                        }) { Text("Save to gallery") }
+                    }
+                    val path = m.filePath
+                    val full by produceState<Bitmap?>(null, path) {
+                        value = if (path == null) null else withContext(Dispatchers.IO) {
+                            runCatching { ImageUtil.decode(context, Uri.fromFile(File(path)), 2048) }.getOrNull()
+                        }
+                    }
+                    val fb = full
+                    if (fb != null) Image(fb.asImageBitmap(), null, Modifier.weight(1f).fillMaxWidth(), contentScale = ContentScale.Fit)
+                }
+            }
+        }
         translation?.let { TranslationPanel(it, onClose = { vm.closeTranslation() }) }
         if (showEmoji && active) EmojiPicker { input += it }
         if (tooLong) {
             Text("Too long to send over Bluetooth. Please shorten the message.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp))
         }
         if (active) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                IconButton(onClick = { showEmoji = !showEmoji }) { Icon(Icons.Filled.EmojiEmotions, "Emoji") }
-                OutlinedTextField(value = input, onValueChange = { input = it }, placeholder = { Text("Message the group") }, maxLines = 4, modifier = Modifier.weight(1f))
-                IconButton(enabled = input.isNotBlank() && !tooLong, onClick = { vm.send(input); input = "" }) {
-                    Icon(Icons.AutoMirrored.Filled.Send, "Send")
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IconButton(enabled = !recording, onClick = {
+                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                }) { Icon(Icons.Filled.AddPhotoAlternate, "Send picture") }
+                IconButton(enabled = !recording, onClick = { showEmoji = !showEmoji }) { Icon(Icons.Filled.EmojiEmotions, "Emoji") }
+                if (recording) {
+                    Row(
+                        Modifier.weight(1f).padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(Modifier.size(10.dp).clip(CircleShape).background(MaterialTheme.colorScheme.error))
+                        Text("${formatDuration(elapsedMs)} / 0:30")
+                        Text(
+                            if (willCancel) "Release to cancel" else "\u2190 Slide left to cancel",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    OutlinedTextField(value = input, onValueChange = { input = it }, placeholder = { Text("Message the group") }, maxLines = 4, modifier = Modifier.weight(1f))
+                }
+                if (input.isBlank() || recording) {
+                    HoldToRecordButton(
+                        recording = recording,
+                        onStart = startRecording,
+                        onSlide = { willCancel = it },
+                        onEnd = { cancelled -> finishRecording(!cancelled) }
+                    )
+                } else {
+                    IconButton(enabled = !tooLong, onClick = { vm.send(input); input = "" }) {
+                        Icon(Icons.AutoMirrored.Filled.Send, "Send")
+                    }
                 }
             }
         } else {
@@ -478,7 +671,8 @@ private fun GroupBubble(
     onAvatar: () -> Unit,
     onCopy: () -> Unit,
     onTranslate: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onOpenImage: () -> Unit
 ) {
     var menu by remember { mutableStateOf(false) }
     val bubbles = LocalBubbles.current
@@ -508,15 +702,19 @@ private fun GroupBubble(
         ) {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
                 if (!m.fromMe) Text(m.senderName ?: "Member", style = MaterialTheme.typography.labelMedium, color = subColor)
-                Text(m.text)
+                when (m.kind) {
+                    1 -> ImageContent(m, onOpenImage)
+                    2 -> VoiceContent(m)
+                    else -> Text(m.text)
+                }
                 Text(
                     groupTime(m.timestamp) + if (status.isNotEmpty()) "  \u00B7  $status" else "",
                     style = MaterialTheme.typography.labelSmall,
                     color = subColor
                 )
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Copy") }, onClick = { onCopy(); menu = false })
-                    DropdownMenuItem(text = { Text("Translate") }, onClick = { onTranslate(); menu = false })
+                    if (m.kind == 0) DropdownMenuItem(text = { Text("Copy") }, onClick = { onCopy(); menu = false })
+                    if (m.kind == 0) DropdownMenuItem(text = { Text("Translate") }, onClick = { onTranslate(); menu = false })
                     DropdownMenuItem(text = { Text("Delete for me") }, onClick = { onDelete(); menu = false })
                 }
             }

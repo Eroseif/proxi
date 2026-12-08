@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.Color as ComposeColor
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashReporter.install(applicationContext)
         NearbyManager.init(applicationContext)
         Notifier.ensureChannels(applicationContext)
         IntentRouter.handle(intent)

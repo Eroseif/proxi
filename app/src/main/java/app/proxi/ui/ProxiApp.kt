@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -37,6 +38,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import app.proxi.CrashReporter
 import app.proxi.data.NotifPrefs
 import app.proxi.games.GameCatalog
 import app.proxi.wireless.GameManager
@@ -52,14 +54,42 @@ fun ProxiApp(vm: MainViewModel = viewModel()) {
     val context = LocalContext.current
     var permsOk by remember { mutableStateOf(DiagnosticsPermissions.allGranted(context)) }
     val state by vm.state.collectAsStateWithLifecycle()
+    var crash by remember { mutableStateOf(CrashReporter.pending(context)) }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        crash?.let { report ->
+            AlertDialog(
+                onDismissRequest = { CrashReporter.clear(context); crash = null },
+                title = { Text("PROXI closed unexpectedly") },
+                text = { Text("A short report was saved on this phone (technical details only, no messages). Sharing it helps fix the problem.") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, report)
+                        }
+                        context.startActivity(Intent.createChooser(send, "Share crash report"))
+                        CrashReporter.clear(context)
+                        crash = null
+                    }) { Text("Share report") }
+                },
+                dismissButton = { TextButton(onClick = { CrashReporter.clear(context); crash = null }) { Text("Dismiss") } }
+            )
+        }
         if (!permsOk) {
             PermissionGate(onGranted = { permsOk = true })
             return@Surface
         }
         when (val s = state) {
             ProfileState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+                androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(20.dp)) {
+                    androidx.compose.foundation.Image(
+                        androidx.compose.ui.res.painterResource(app.proxi.R.drawable.proxi_logo_white),
+                        contentDescription = "PROXI",
+                        modifier = Modifier.size(96.dp),
+                        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(MaterialTheme.colorScheme.onBackground)
+                    )
+                    CircularProgressIndicator()
+                }
             }
             ProfileState.None -> ProfileScreen(
                 initial = null,

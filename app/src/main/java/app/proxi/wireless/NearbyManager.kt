@@ -79,7 +79,7 @@ object NearbyManager {
     private var aware: AwareTransport? = null
     private val lastDirectRequest = HashMap<String, Long>()
     private val lanPeers = ConcurrentHashMap<String, LanPeer>() // peerId -> peer on our Wi-Fi network
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + kotlinx.coroutines.CoroutineExceptionHandler { _, e -> addLog("Error: ${e.message}") })
     private val profiles = HashMap<String, Prof>()      // discovery token -> verified profile
     private val lastTry = HashMap<String, Long>()       // token -> last profile fetch attempt
     private val lastSend = HashMap<String, Long>()      // message id -> last send attempt
@@ -124,6 +124,7 @@ object NearbyManager {
     fun init(context: Context) {
         if (appContext != null) return
         val c = context.applicationContext
+        app.proxi.CrashReporter.install(c)
         appContext = c
         dao = ProxiDatabase.get(c).chatDao()
         groupDao = ProxiDatabase.get(c).groupDao()
@@ -234,7 +235,7 @@ object NearbyManager {
         val wifiOk = startLan()
         val directOk = startDirect()
         aware?.localPort = lan?.port ?: 0
-        awareOn.value = aware?.start() == true
+        awareOn.value = runCatching { aware?.start() == true }.getOrDefault(false)
         val bleOk = startEngine()
         return bleOk || wifiOk || directOk
     }
@@ -269,7 +270,7 @@ object NearbyManager {
     }
 
     private fun startDirect(): Boolean {
-        val ok = direct?.start() == true
+        val ok = runCatching { direct?.start() == true }.getOrDefault(false)
         directOn.value = ok
         return ok
     }
@@ -312,12 +313,12 @@ object NearbyManager {
         lastDirectRequest[peerId] = now
         if (aware?.peerFor(peerId) != null) {
             aware?.localPort = lan?.port ?: 0
-            aware?.connect(peerId) // Wi-Fi Aware needs no invitation, so it goes first
+            runCatching { aware?.connect(peerId) } // Wi-Fi Aware needs no invitation, so it goes first
             return
         }
         val peer = d.peerFor(peerId) ?: return
         addLog("Wi-Fi Direct: connecting to ${peer.name}")
-        d.connect(peer, myId < peerId)
+        runCatching { d.connect(peer, myId < peerId) }
     }
 
     private fun startLan(): Boolean {
@@ -419,6 +420,14 @@ object NearbyManager {
     }
 
     private fun onPeers(list: List<BlePeer>) {
+        try {
+            onPeersUnsafe(list)
+        } catch (e: Exception) {
+            addLog("Error updating the list of people: ${e.message}")
+        }
+    }
+
+    private fun onPeersUnsafe(list: List<BlePeer>) {
         blePeers.value = list
         rebuildUsers()
         pump()
@@ -481,7 +490,11 @@ object NearbyManager {
                 )
             )
         }
-        users.value = out.sortedWith(compareByDescending<NearbyUser> { it.favourite }.thenByDescending { it.rssi })
+        // One entry per person and per token: the list uses these as keys, and a repeat would crash it.
+        val seenIds = HashSet<String>()
+        val seenTokens = HashSet<String>()
+        users.value = out.filter { u -> (u.peerId == null || seenIds.add(u.peerId)) && seenTokens.add(u.token) }
+            .sortedWith(compareByDescending<NearbyUser> { it.favourite }.thenByDescending { it.rssi })
     }
 
     private fun profFor(peerId: String): Prof? {
@@ -678,7 +691,12 @@ object NearbyManager {
             }
             return
         }
-        val plainHeader = "A\n${m.id}\n${me.id}\n$myName\n${m.timestamp}\n${m.kind}\n${m.sizeBytes}\n${m.sha256}\n${m.durationMs}\n${m.fileKey}"
+        // A hidden per-member copy of a group picture/voice message (kind 11/12) travels under the group message's ID.
+        val carrier = m.kind >= 11
+        val wireId = if (carrier) m.text else m.id
+        val wireKind = if (carrier) m.kind - 10 else m.kind
+        val groupId = if (carrier) (m.senderId ?: "") else ""
+        val plainHeader = "A\n$wireId\n${me.id}\n$myName\n${m.timestamp}\n$wireKind\n${m.sizeBytes}\n${m.sha256}\n${m.durationMs}\n${m.fileKey}\n$groupId"
         val header = Crypto.seal(me, plainHeader.toByteArray(Charsets.UTF_8), prof.pub)
         val onProgress: (Int) -> Unit = { sent -> scope.launch(Dispatchers.IO) { dao?.setProgress(m.id, sent) } }
         val finish: (Boolean) -> Unit = { ok ->
@@ -687,6 +705,10 @@ object NearbyManager {
                     withContext(Dispatchers.IO) {
                         dao?.completeOutgoing(m.id)
                         if (m.kind >= 3) dao?.deleteMessage(m.id) // hidden control or picture message
+                        if (m.kind >= 11) {
+                            dao?.bumpDelivered(m.text)
+                            dao?.markAllDelivered(m.text)
+                        }
                     }
                     runCatching { blob.delete() }
                 }
@@ -708,12 +730,12 @@ object NearbyManager {
                     } else {
                         l2capFails[b.token] = (l2capFails[b.token] ?: 0) + 1
                         addLog("Fast channel failed, trying the slower GATT path")
-                        engine?.sendAttachment(b, header, m.id, blob, onProgress, finish)
+                        engine?.sendAttachment(b, header, wireId, blob, onProgress, finish)
                     }
                 }
             } else {
                 addLog("Sending ${m.sizeBytes} bytes over Bluetooth GATT (slow path)")
-                engine?.sendAttachment(b, header, m.id, blob, onProgress, finish)
+                engine?.sendAttachment(b, header, wireId, blob, onProgress, finish)
             }
         }
         if (lanPeer != null) {
@@ -884,7 +906,14 @@ object NearbyManager {
     // ---------------- receiving (runs on Bluetooth threads) ----------------
 
     /** Returns true only once the data is safely stored (or is a harmless diagnostic test). */
-    private fun handleFrame(frame: ByteArray): Boolean {
+    private fun handleFrame(frame: ByteArray): Boolean = try {
+        handleFrameUnsafe(frame)
+    } catch (e: Exception) {
+        addLog("Error handling a frame: ${e.message}")
+        false
+    }
+
+    private fun handleFrameUnsafe(frame: ByteArray): Boolean {
         if (frame.isEmpty()) return false
         return when (frame[0]) {
             'E'.code.toByte() -> {
@@ -967,25 +996,43 @@ object NearbyManager {
         val sha = p[7]
         val duration = p[8].toIntOrNull() ?: 0
         val fileKey = p[9]
+        val groupId = p.getOrNull(10)?.trim() ?: ""
         if (fromId != opened.senderId) return false
         if (fromId in blockedIds) return false
         if (id.length != 36 || kind !in 1..4 || size !in 1..MAX_ATTACHMENT || sha.length != 64 || fileKey.length != 44) return false
         if (fromId == myId) return true
         val d = dao ?: return false
         return try {
+            var accepted = true
             runBlocking(Dispatchers.IO) {
                 ensureContact(d, fromId, fromName, opened.senderPub)
+                var conversation = fromId
+                var senderId: String? = null
+                var senderName: String? = null
+                if (groupId.isNotEmpty()) {
+                    // A group picture or voice message: only from a joined member of a group we are in.
+                    val gd = groupDao
+                    val g = gd?.group(groupId)
+                    val member = gd?.members(groupId)?.firstOrNull { it.peerId == fromId && it.joined }
+                    if (g == null || g.status != GroupManager.ACTIVE || member == null) {
+                        accepted = false
+                        return@runBlocking
+                    }
+                    conversation = groupId
+                    senderId = fromId
+                    senderName = member.name
+                }
                 d.insertMessage(
                     MessageEntity(
-                        id, fromId, false, "", timestamp, 1, false,
+                        id, conversation, false, "", timestamp, 1, false,
                         kind = kind, filePath = null, sizeBytes = size, progress = 0, durationMs = duration,
-                        sha256 = sha, fileKey = fileKey
+                        sha256 = sha, fileKey = fileKey, senderId = senderId, senderName = senderName
                     )
                 )
                 incomingId = id
                 incomingReceived = d.message(id)?.progress ?: 0
             }
-            true
+            accepted
         } catch (e: Exception) {
             addLog("Could not accept attachment: ${e.message}")
             false
@@ -1071,7 +1118,12 @@ object NearbyManager {
         part.delete()
         d.completeIncoming(m.id, dest.absolutePath)
         addLog("Received, verified and decrypted ${plain.size} bytes")
-        notifyIncoming(m.peerId, d.contact(m.peerId)?.name ?: "PROXI user", attachmentNote(m.kind))
+        if (m.senderId != null) {
+            val gname = groupDao?.group(m.peerId)?.name ?: "Group"
+            notifyIncoming("g:${m.peerId}", gname, "${m.senderName ?: "Someone"}: ${attachmentNote(m.kind).removePrefix("Sent you a ")}")
+        } else {
+            notifyIncoming(m.peerId, d.contact(m.peerId)?.name ?: "PROXI user", attachmentNote(m.kind))
+        }
         return true
     }
 

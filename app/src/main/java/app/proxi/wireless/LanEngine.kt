@@ -266,11 +266,11 @@ class LanEngine(
 
     // ---------- receiving ----------
     private fun acceptLoop(ss: ServerSocket) {
-        Thread {
+        safeThread {
             try {
                 while (isRunning) {
                     val s = ss.accept()
-                    Thread {
+                    safeThread {
                         try {
                             s.soTimeout = 20_000
                             s.tcpNoDelay = true
@@ -370,7 +370,7 @@ class LanEngine(
         val now = System.currentTimeMillis()
         if (now - (lastProbeBack[key] ?: 0L) < 20_000) return
         lastProbeBack[key] = now
-        Thread {
+        safeThread {
             try { probe(address, HashSet()) } catch (e: Exception) { /* not a PROXI phone */ }
         }.start()
     }
@@ -413,7 +413,7 @@ class LanEngine(
 
     /** Asks one known address (for example the far end of a Wi-Fi Aware link) who it is. */
     fun probeAt(host: InetAddress, port: Int) {
-        Thread {
+        safeThread {
             try { probe(host, HashSet(), port, 3_000) } catch (e: Exception) { log("Wi-Fi: no answer from the linked phone (${e.message})") }
         }.start()
     }
@@ -421,11 +421,11 @@ class LanEngine(
     /** Looks for PROXI phones on the same network by asking every address on it (a few seconds). */
     fun scan() {
         if (!isRunning || !scanning.compareAndSet(false, true)) return
-        Thread {
+        safeThread {
             val seen = ConcurrentHashMap.newKeySet<String>()
             try {
                 val hosts = candidateHosts()
-                if (hosts.isEmpty()) return@Thread
+                if (hosts.isEmpty()) return@safeThread
                 log("Wi-Fi: checking ${hosts.size} addresses on this network")
                 val pool = Executors.newFixedThreadPool(32)
                 val latch = CountDownLatch(hosts.size)
@@ -439,6 +439,8 @@ class LanEngine(
                 var changed = false
                 found.keys.filter { it.startsWith("scan-") && it !in seen }.forEach { found.remove(it); changed = true }
                 if (changed) onChanged()
+            } catch (e: Exception) {
+                log("Wi-Fi: network check stopped (${e.message})")
             } finally {
                 scanning.set(false)
             }
@@ -471,7 +473,7 @@ class LanEngine(
 
     /** One encrypted frame; [done] gets true only when the other phone confirmed it stored it. */
     fun sendFrame(host: InetAddress, port: Int, frame: ByteArray, done: (Boolean) -> Unit) {
-        Thread {
+        safeThread {
             var ok = false
             try {
                 open(host, port).use { s ->
@@ -493,7 +495,7 @@ class LanEngine(
         host: InetAddress, port: Int, header: ByteArray, size: Int, file: File,
         onProgress: (Int) -> Unit, done: (Boolean) -> Unit
     ) {
-        Thread {
+        safeThread {
             var ok = false
             try {
                 open(host, port).use { s ->
@@ -536,7 +538,7 @@ class LanEngine(
         host: InetAddress, port: Int, header: ByteArray, onFail: (String) -> Unit,
         onConnected: (DataInputStream, DataOutputStream, () -> Unit) -> Unit
     ) {
-        Thread {
+        safeThread {
             var socket: Socket? = null
             var connected = false
             try {

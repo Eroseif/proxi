@@ -153,7 +153,7 @@ private fun deleteFiles(paths: List<String>) {
     paths.forEach { runCatching { File(it).delete() } }
 }
 
-private fun saveToGallery(context: Context, path: String): Boolean {
+fun saveToGallery(context: Context, path: String): Boolean {
     return try {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "PROXI_${System.currentTimeMillis()}.jpg")
@@ -783,7 +783,7 @@ fun ChatScreen(peerId: String, onBack: () -> Unit, vm: ChatViewModel = viewModel
 }
 
 @Composable
-private fun ImageContent(m: MessageEntity, onOpen: () -> Unit) {
+fun ImageContent(m: MessageEntity, onOpen: () -> Unit) {
     val context = LocalContext.current
     val path = m.filePath
     val bmp by produceState<Bitmap?>(null, path) {

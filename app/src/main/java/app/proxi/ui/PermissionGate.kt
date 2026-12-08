@@ -74,7 +74,8 @@ fun PermissionGate(onGranted: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Image(painterResource(R.drawable.proxi_logo_white), contentDescription = null, modifier = Modifier.size(110.dp))
+        Image(painterResource(R.drawable.proxi_logo_white),
+        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(androidx.compose.material3.MaterialTheme.colorScheme.onBackground), contentDescription = null, modifier = Modifier.size(110.dp))
         Text("Permissions required", style = MaterialTheme.typography.headlineSmall)
         Text(
             "PROXI finds and talks to people nearby using Bluetooth and Wi-Fi, so it cannot work without these permissions. " +

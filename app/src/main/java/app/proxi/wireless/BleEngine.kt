@@ -310,11 +310,11 @@ class BleEngine(
             l2capServer = server
             psm = server.psm
             log("BLE: fast data channel ready (PSM $psm)")
-            Thread {
+            safeThread {
                 try {
                     while (isRunning) {
                         val socket = server.accept()
-                        Thread {
+                        safeThread {
                             try {
                                 streamHandler?.invoke(socket.inputStream, socket.outputStream)
                             } catch (e: Exception) {
@@ -342,7 +342,7 @@ class BleEngine(
         peer: BlePeer, psm: Int, header: ByteArray, onFail: (String) -> Unit,
         onConnected: (DataInputStream, DataOutputStream, () -> Unit) -> Unit
     ) {
-        Thread {
+        safeThread {
             var socket: BluetoothSocket? = null
             val connected = AtomicBoolean(false)
             val watchdog = Runnable { if (!connected.get()) runCatching { socket?.close() } }
@@ -377,7 +377,7 @@ class BleEngine(
         peer: BlePeer, psm: Int, header: ByteArray, size: Int, file: File,
         onProgress: (Int) -> Unit, done: (Boolean) -> Unit
     ) {
-        Thread {
+        safeThread {
             var socket: BluetoothSocket? = null
             val last = AtomicLong(SystemClock.elapsedRealtime())
             val finished = AtomicBoolean(false)

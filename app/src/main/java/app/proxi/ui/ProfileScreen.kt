@@ -102,6 +102,7 @@ fun ProfileScreen(
         if (isSetup) {
             Image(
                 painterResource(R.drawable.proxi_logo_white),
+        colorFilter = androidx.compose.ui.graphics.ColorFilter.tint(androidx.compose.material3.MaterialTheme.colorScheme.onBackground),
                 contentDescription = "PROXI logo",
                 modifier = Modifier.size(96.dp).align(Alignment.CenterHorizontally)
             )

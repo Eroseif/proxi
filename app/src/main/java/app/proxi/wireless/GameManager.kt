@@ -71,7 +71,7 @@ object GameManager {
     @Volatile private var running = false
     @Volatile private var closer: (() -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> })
 
     /** Returns why a game cannot start right now, or null if it can. */
     fun canPlayWith(peerId: String): String? = when {
@@ -206,7 +206,7 @@ object GameManager {
         closer = close
         running = true
         status.value = "Connected"
-        val writer = Thread {
+        val writer = safeThread {
             var last = SystemClock.elapsedRealtime()
             var ticks = 0
             try {

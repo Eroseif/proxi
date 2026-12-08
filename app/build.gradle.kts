@@ -15,8 +15,8 @@ android {
         applicationId = "app.proxi"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.0-beta"
+        versionCode = 6
+        versionName = "1.3.1-beta"
         // 64-bit phones only: roughly halves the size of the native ML Kit libraries.
         ndk { abiFilters += listOf("arm64-v8a") }
     }

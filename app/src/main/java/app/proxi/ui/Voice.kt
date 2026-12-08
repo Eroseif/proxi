@@ -129,7 +129,7 @@ class VoiceRecorder(private val context: Context) {
 /** One voice message plays at a time. */
 object VoicePlayer {
     private var player: MediaPlayer? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main + kotlinx.coroutines.CoroutineExceptionHandler { _, _ -> })
     private var ticker: Job? = null
     val playingId = MutableStateFlow<String?>(null)
     val position = MutableStateFlow(0)

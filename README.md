@@ -128,3 +128,9 @@ PROXI now finds other PROXI phones with Wi-Fi Direct service discovery and forms
 
 ## Wi-Fi Aware (v1.2.0-beta)
 Optional extra for phones that support it: discovery with no router and no invitation prompt, then a private data path for the normal encrypted transport. Tried before Wi-Fi Direct. Not yet verified on real phones.
+
+## Group pictures and voice (v1.3.0-beta)
+Groups can now carry pictures and voice messages (30 s). The file is encrypted once; every other member gets their own hidden encrypted copy, delivered when that member is reachable and counted in "Delivered to X of Y". Receivers accept it only from a joined member of a group they are in. Deleting history removes the group's saved files. Also new: a crash reporter (a report is saved if the app closes unexpectedly and the app offers to share it on the next start) and a fix for a repeated-entry crash in the Nearby list.
+
+## Stability pass (v1.3.1-beta)
+Every background thread now runs inside a guard that cannot take the whole app down, coroutine scopes have exception handlers, frame and peer-list handlers catch their own errors, the logo is tinted so it is visible in the light theme, and the start-up screen shows the logo.
